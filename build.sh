@@ -26,6 +26,24 @@ case "${1:-payload}" in
         # pipeline test; the server is restarted ~20 s in to exercise reconnection
         ( sleep 20; docker restart -t 0 mediamtx >/dev/null ) &
         net bash tests/test_stream.sh
-        wait ;;
+        wait
+        # RTMPS: test CA + server certificate for "mediamtx-tls", MediaMTX with RTMPS on 1936
+        docker volume create ptl-certs >/dev/null
+        MSYS_NO_PATHCONV=1 docker run --rm -v ptl-certs:/certs "$IMAGE" bash -c '
+            cd /certs && rm -f * &&
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=ptl test CA" -keyout ca.key -out ca.crt 2>/dev/null &&
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=mediamtx-tls" -keyout server.key -out server.csr 2>/dev/null &&
+            printf "subjectAltName=DNS:mediamtx-tls\n" > ext.cnf &&
+            openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile ext.cnf -out server.crt 2>/dev/null &&
+            chmod 644 *'
+        docker rm -f mediamtx-tls >/dev/null 2>&1 || true
+        MSYS_NO_PATHCONV=1 docker run -d --rm --name mediamtx-tls --network ptl-net -v ptl-certs:/certs:ro \
+            -e MTX_RTMPENCRYPTION=optional -e MTX_RTMPSADDRESS=:1936 \
+            -e MTX_RTMPSERVERKEY=/certs/server.key -e MTX_RTMPSERVERCERT=/certs/server.crt \
+            bluenviron/mediamtx:latest >/dev/null
+        trap 'docker stop mediamtx mediamtx-tls >/dev/null 2>&1 || true' EXIT
+        sleep 2
+        MSYS_NO_PATHCONV=1 docker run --rm --network ptl-net -v ptl-certs:/certs:ro -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_tls.sh
+        MSYS_NO_PATHCONV=1 docker run --rm -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_http.sh ;;
     *) echo "usage: bash build.sh [payload|test|e2e]" >&2; exit 2 ;;
 esac

@@ -6,6 +6,9 @@
 #include "h264.h"
 #include "log.h"
 #include "rtmp.h"
+#ifdef PTL_WITH_TLS
+#include "tls.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +72,19 @@ int main(int argc, char **argv) {
     if (!nau || !naf || !sps || !pps) return 2;
 
     char err[256];
+#ifdef PTL_WITH_TLS
+    /* RTMPS tests: trust the test CA in $PTL_TEST_CA besides the embedded roots */
+    static char ca[16384];
+    const char *ca_path = getenv("PTL_TEST_CA");
+    if (ca_path) {
+        FILE *cf = fopen(ca_path, "rb");
+        size_t cn = cf ? fread(ca, 1, sizeof(ca) - 1, cf) : 0;
+        if (cf) fclose(cf);
+        ca[cn] = 0;
+        tls_set_extra_ca(ca);
+    }
+    rtmp_set_tls_opener(tls_open);
+#endif
     rtmp_t *r = rtmp_publish(argv[1], argv[2], NULL, err, sizeof(err));
     if (!r) { plog("[push] publish failed: %s\n", err); return 1; }
 
