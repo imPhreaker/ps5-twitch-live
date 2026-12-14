@@ -1,0 +1,8 @@
+out/
+build-env/logs/
+*.h264
+*.wav
+*.pcm
+*.flv
+*.log
+__pycache__/
