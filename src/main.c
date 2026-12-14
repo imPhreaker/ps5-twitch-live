@@ -1,13 +1,17 @@
 /* ps5-twitch-live entry point.
  *
- * With /data/ps5-twitch-live/stream.ini (url + key): streams to the RTMP server until
- * stopped (seconds= elapses, the file /data/ps5-twitch-live/stop appears, or a newer
- * copy of the payload is launched). Without it: runs the phase 1 capture test.
+ * Resident payload: web panel on :8099 (settings, stream key, start/stop, status),
+ * streaming to Twitch over RTMPS (or any RTMP/RTMPS server). Stops when the file
+ * /data/ps5-twitch-live/stop appears or a newer copy of the payload is launched.
+ * With /data/ps5-twitch-live/capture.ini present it runs the phase 1 capture test instead.
  *
  * Based on ps5-discord-ng (c) 2026 geodox, MIT. */
 #include "capture_test.h"
+#include "control.h"
+#include "http.h"
 #include "log.h"
-#include "stream.h"
+#include "rtmp.h"
+#include "tls.h"
 #include "version.h"
 
 #include <errno.h>
@@ -23,10 +27,11 @@
 
 #define DATA_DIR   "/data/ps5-twitch-live"
 #define LOG_PATH   DATA_DIR "/ps5-twitch-live.log"
-#define INI_PATH   DATA_DIR "/stream.ini"
+#define INI_PATH   DATA_DIR "/stream.ini"   /* phase 2 file, imported once */
+#define CAPTURE_INI DATA_DIR "/capture.ini"
+#define HTTP_PORT  8099
 #define PID_PATH   DATA_DIR "/pid"
 #define STOP_PATH  DATA_DIR "/stop"
-#define DUMP_PATH  DATA_DIR "/dump.flv"
 
 static volatile int g_stop;
 
@@ -87,69 +92,27 @@ static void *stop_watcher(void *arg) {
     return NULL;
 }
 
-/* ---- stream.ini ------------------------------------------------------------------- */
-static void apply_preset(stream_cfg_t *c, const char *v) {
-    if (!strcmp(v, "720p30"))       { c->width = 1280; c->height = 720;  c->fps = 30; c->video_kbps = 3000; }
-    else if (!strcmp(v, "720p60"))  { c->width = 1280; c->height = 720;  c->fps = 60; c->video_kbps = 4500; }
-    else if (!strcmp(v, "1080p30")) { c->width = 1920; c->height = 1080; c->fps = 30; c->video_kbps = 4500; }
-    else if (!strcmp(v, "1080p60")) { c->width = 1920; c->height = 1080; c->fps = 60; c->video_kbps = 6000; }
-    else plog("[main] stream.ini: unknown preset '%s' ignored\n", v);
-}
-
-static int load_stream_ini(stream_cfg_t *c) {
-    FILE *f = fopen(INI_PATH, "rb");
-    if (!f) return -1;
-    memset(c, 0, sizeof(*c));
-    apply_preset(c, "720p60");
-    c->audio_kbps = 128;
-    char line[600];
-    for (int pass = 0; pass < 2; pass++) { /* preset first, then keys that override it */
-        rewind(f);
-        while (fgets(line, sizeof(line), f)) {
-            char k[64], v[512];
-            if (line[0] == '#' || line[0] == ';') continue;
-            if (sscanf(line, " %63[^= ] = %511s", k, v) != 2) continue;
-            unsigned long n = strtoul(v, NULL, 10);
-            if (pass == 0) { if (!strcmp(k, "preset")) apply_preset(c, v); continue; }
-            if      (!strcmp(k, "preset")) continue;
-            else if (!strcmp(k, "url")) snprintf(c->url, sizeof(c->url), "%s", v);
-            else if (!strcmp(k, "key")) snprintf(c->key, sizeof(c->key), "%s", v);
-            else if (!strcmp(k, "video_kbps")) c->video_kbps = (uint32_t)n;
-            else if (!strcmp(k, "audio_kbps")) c->audio_kbps = (uint32_t)n;
-            else if (!strcmp(k, "seconds")) c->seconds = (uint32_t)n;
-            else if (!strcmp(k, "full_screen")) c->full_screen = (uint32_t)n;
-            else if (!strcmp(k, "dump_flv_s")) c->dump_flv_s = (uint32_t)n;
-            else plog("[main] stream.ini: unknown key '%s' ignored\n", k);
-        }
+static void *http_thread(void *arg) {
+    (void)arg;
+    int rc = http_serve(HTTP_PORT, &g_stop);
+    if (rc != 0) {
+        plog("[main] web panel could not start on :%d (%d)\n", HTTP_PORT, rc);
+        notify("ps5-twitch-live: porta %d ocupada, painel indisponivel", HTTP_PORT);
     }
-    fclose(f);
-    if (c->video_kbps < 500) c->video_kbps = 500;
-    if (c->video_kbps > 8000) c->video_kbps = 8000;
-    if (c->audio_kbps < 64) c->audio_kbps = 64;
-    if (c->audio_kbps > 160) c->audio_kbps = 160; /* Twitch maximum */
-    if (c->dump_flv_s > 120) c->dump_flv_s = 120;
-    c->dump_path = DUMP_PATH;
-    return (c->url[0] && c->key[0]) ? 0 : -2;
+    return NULL;
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     mkdir(DATA_DIR, 0755);
     log_open(LOG_PATH);
     plog("[main] ps5-twitch-live %s pid %d\n", PTL_VERSION_FULL, (int)getpid());
 
-    stream_cfg_t cfg;
-    int ini = load_stream_ini(&cfg);
-    if (ini == -1) {
-        plog("[main] no %s: running the phase 1 capture test\n", INI_PATH);
+    if (access(CAPTURE_INI, F_OK) == 0) {
+        plog("[main] %s present: running the phase 1 capture test\n", CAPTURE_INI);
         int rc = capture_test_run();
         log_close();
         return rc;
-    }
-    if (ini != 0) {
-        plog("[main] %s needs both url= and key=\n", INI_PATH);
-        notify("ps5-twitch-live: stream.ini sem url= ou key=");
-        log_close();
-        return 1;
     }
 
     if (take_over_instance() != 0) {
@@ -159,19 +122,33 @@ int main(void) {
     }
     unlink(STOP_PATH);
 
-    plog("[main] stream: %ux%u@%u video %u kbps audio %u kbps, url=%s key=<%zu chars>, seconds=%u, "
-         "full_screen=%u dump_flv_s=%u\n", cfg.width, cfg.height, cfg.fps, cfg.video_kbps, cfg.audio_kbps,
-         cfg.url, strlen(cfg.key), cfg.seconds, cfg.full_screen, cfg.dump_flv_s);
+    char err[160] = "";
+    if (tls_init(err, sizeof(err)) != 0) {
+        plog("[main] TLS unavailable: %s (rtmps and the key vault will not work)\n", err);
+        notify("ps5-twitch-live: TLS indisponivel (%s)", err);
+    }
+    rtmp_set_tls_opener(tls_open);
+    ctl_init(DATA_DIR, LOG_PATH, INI_PATH);
 
-    pthread_t w;
+    pthread_t ht, w;
+    if (pthread_create(&ht, NULL, http_thread, NULL) != 0) plog("[main] http thread failed\n");
     if (pthread_create(&w, NULL, stop_watcher, NULL) == 0) pthread_detach(w);
 
-    notify("ps5-twitch-live: transmitindo para %s", cfg.url);
-    int rc = stream_run(&cfg, &g_stop);
-    g_stop = 1;
-    memset(cfg.key, 0, sizeof(cfg.key));
-    if (rc != 0) notify("ps5-twitch-live: falha ao iniciar a captura (%d), veja o log", rc);
-    else notify("ps5-twitch-live: transmissao encerrada");
+    char ip[64];
+    http_lan_ip(ip, sizeof(ip));
+    plog("[main] panel: http://%s:%d/\n", ip, HTTP_PORT);
+    notify("ps5-twitch-live: painel em http://%s:%d", ip, HTTP_PORT);
+
+    if (ctl_autostart_enabled()) {
+        plog("[main] autostart\n");
+        if (ctl_start(err, sizeof(err)) != 0) plog("[main] autostart failed: %s\n", err);
+    }
+
+    while (!g_stop) usleep(250000);
+
+    plog("[main] shutting down\n");
+    ctl_stop();
+    pthread_join(ht, NULL);
 
     FILE *f = fopen(PID_PATH, "rb");
     if (f) {
@@ -182,5 +159,5 @@ int main(void) {
     }
     plog("[main] exit\n");
     log_close();
-    return rc ? 1 : 0;
+    return 0;
 }

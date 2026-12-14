@@ -70,6 +70,23 @@ static atomic_ullong st_v_frames, st_v_bytes, st_v_idr, st_a_pkts, st_a_silence,
 static atomic_ullong st_dropped, st_reconnects, st_congestion;
 static atomic_int st_connected, st_audio_live;
 
+static pthread_mutex_t g_stats_m = PTHREAD_MUTEX_INITIALIZER;
+static stream_stats_t g_stats;
+
+static void set_phase(int phase, const char *err) {
+    pthread_mutex_lock(&g_stats_m);
+    g_stats.phase = phase;
+    if (err) snprintf(g_stats.last_error, sizeof(g_stats.last_error), "%s", err);
+    else if (phase == STREAM_LIVE) g_stats.last_error[0] = '\0';
+    pthread_mutex_unlock(&g_stats_m);
+}
+
+void stream_get_stats(stream_stats_t *out) {
+    pthread_mutex_lock(&g_stats_m);
+    *out = g_stats;
+    pthread_mutex_unlock(&g_stats_m);
+}
+
 static int stopping(void) { return atomic_load(&g_quit) || (g_stop && *g_stop); }
 
 static void queue_drain_locked(void) {
@@ -331,6 +348,7 @@ static void *sender_thread(void *arg) {
             conn = rtmp_publish(g_cfg->url, g_cfg->key, &opts, err, sizeof(err));
             if (!conn) {
                 plog("[rtmp] connect failed: %s; retry in %d s\n", err, backoff_s);
+                set_phase(connections ? STREAM_RECONNECTING : STREAM_CONNECTING, err);
                 next_connect = mono_us() + (uint64_t)backoff_s * 1000000ULL;
                 backoff_s = backoff_s * 2 > 10 ? 10 : backoff_s * 2; /* LAN and Twitch: retry at least every 10 s */
                 queue_drain();
@@ -350,6 +368,9 @@ static void *sender_thread(void *arg) {
                 continue;
             }
             atomic_store(&st_connected, 1);
+            set_phase(STREAM_LIVE, NULL);
+            if (connections == 1) notify("ps5-twitch-live: AO VIVO");
+            else notify("ps5-twitch-live: reconectado (#%u)", connections - 1);
             plog("[stream] LIVE (connection #%u); waiting for a keyframe\n", connections);
             queue_drain();
             waiting_key = 1;
@@ -394,6 +415,8 @@ static void *sender_thread(void *arg) {
         if (rc == 0) continue;
         plog("[rtmp] send failed (%d); reconnecting\n", rc);
 drop_conn:
+        set_phase(STREAM_RECONNECTING, "conexao com o servidor perdida, reconectando");
+        notify("ps5-twitch-live: conexao perdida, reconectando...");
         if (dump) { flv_file_close(dump); dump = NULL; dump_done = 1; plog("[flv] dump closed (connection lost)\n"); }
         rtmp_close(conn);
         conn = NULL;
@@ -412,11 +435,21 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     g_cfg = cfg;
     g_stop = stop;
     atomic_store(&g_quit, 0);
+    pthread_mutex_lock(&g_stats_m);
+    memset(&g_stats, 0, sizeof(g_stats));
+    g_stats.phase = STREAM_STARTING;
+    g_stats.started_us = mono_us();
+    pthread_mutex_unlock(&g_stats_m);
+    atomic_store(&st_v_frames, 0); atomic_store(&st_v_bytes, 0); atomic_store(&st_v_idr, 0);
+    atomic_store(&st_a_pkts, 0); atomic_store(&st_a_silence, 0); atomic_store(&st_sent_bytes, 0);
+    atomic_store(&st_dropped, 0); atomic_store(&st_reconnects, 0); atomic_store(&st_congestion, 0);
+    atomic_store(&st_connected, 0); atomic_store(&st_audio_live, 0);
 
-    if (avcap_global_init() != 0) return -1;
+    if (avcap_global_init() != 0) { set_phase(STREAM_IDLE, "falha ao carregar a captura (libSceAvcap2)"); return -1; }
     avcap_cfg_t ac = { cfg->width, cfg->height, cfg->fps, cfg->video_kbps * 1000u, cfg->full_screen };
     g_cap = avcap_open(&ac);
-    if (!g_cap) return -2;
+    if (!g_cap) { set_phase(STREAM_IDLE, "falha ao abrir a captura de video"); return -2; }
+    set_phase(STREAM_CONNECTING, NULL);
 
     pthread_t vt, at, st;
     int v_ok = pthread_create(&vt, NULL, video_thread, NULL) == 0;
@@ -427,8 +460,9 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
         atomic_store(&g_quit, 1);
     }
 
-    uint64_t t0 = mono_us(), last = t0;
+    uint64_t t0 = mono_us(), last = t0, last_log = t0;
     unsigned long long pf = 0, pb = 0, pa = 0, ps = 0, psb = 0;
+    unsigned long long lf = 0, lb = 0, la = 0, ls = 0, lsb = 0;
     while (!stopping()) {
         usleep(250000);
         uint64_t now = mono_us();
@@ -436,27 +470,44 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
             plog("[stream] %u s elapsed, stopping\n", cfg->seconds);
             break;
         }
-        if (now - last >= 5000000ULL) {
+        unsigned long long f = atomic_load(&st_v_frames), b = atomic_load(&st_v_bytes);
+        unsigned long long a = atomic_load(&st_a_pkts), s_ = atomic_load(&st_a_silence);
+        unsigned long long sb = atomic_load(&st_sent_bytes);
+        pthread_mutex_lock(&Q.m);
+        unsigned qn = Q.count;
+        size_t qb = Q.bytes;
+        int64_t qms = (Q.head && Q.tail) ? Q.tail->ts_ms - Q.head->ts_ms : 0;
+        pthread_mutex_unlock(&Q.m);
+
+        if (now - last >= 1000000ULL) { /* per-second numbers for the panel */
             double dt = (double)(now - last) / 1e6;
-            unsigned long long f = atomic_load(&st_v_frames), b = atomic_load(&st_v_bytes);
-            unsigned long long a = atomic_load(&st_a_pkts), s = atomic_load(&st_a_silence);
-            unsigned long long sb = atomic_load(&st_sent_bytes);
-            pthread_mutex_lock(&Q.m);
-            unsigned qn = Q.count;
-            size_t qb = Q.bytes;
-            int64_t qms = (Q.head && Q.tail) ? Q.tail->ts_ms - Q.head->ts_ms : 0;
-            pthread_mutex_unlock(&Q.m);
+            pthread_mutex_lock(&g_stats_m);
+            g_stats.fps = (uint32_t)((double)(f - pf) / dt + 0.5);
+            g_stats.video_kbps = (uint32_t)((double)(b - pb) * 8.0 / dt / 1000.0);
+            g_stats.sent_kbps = (uint32_t)((double)(sb - psb) * 8.0 / dt / 1000.0);
+            g_stats.queue_ms = (uint32_t)(qms > 0 ? qms : 0);
+            g_stats.audio_mode = atomic_load(&st_audio_live) ? 1 : ((s_ - ps) ? 2 : 0);
+            g_stats.reconnects = atomic_load(&st_reconnects);
+            g_stats.overloads = atomic_load(&st_congestion);
+            g_stats.dropped = atomic_load(&st_dropped);
+            pthread_mutex_unlock(&g_stats_m);
+            pf = f; pb = b; pa = a; ps = s_; psb = sb;
+            last = now;
+        }
+        if (now - last_log >= 5000000ULL) {
+            double dt = (double)(now - last_log) / 1e6;
             plog("[stream] %s | video %.1f fps %.0f kbps idr=%llu | audio %s %.1f pkt/s (silence %.1f/s) | "
                  "sent %.0f kbps | queue %u pkts %zu KB %lld ms | dropped %llu reconnects %llu overloads %llu\n",
                  atomic_load(&st_connected) ? "LIVE" : "OFFLINE",
-                 (double)(f - pf) / dt, (double)(b - pb) * 8.0 / dt / 1000.0, atomic_load(&st_v_idr),
-                 atomic_load(&st_audio_live) ? "AAC" : "silence", (double)(a - pa) / dt, (double)(s - ps) / dt,
-                 (double)(sb - psb) * 8.0 / dt / 1000.0, qn, qb / 1024, (long long)qms,
+                 (double)(f - lf) / dt, (double)(b - lb) * 8.0 / dt / 1000.0, atomic_load(&st_v_idr),
+                 atomic_load(&st_audio_live) ? "AAC" : "silence", (double)(a - la) / dt, (double)(s_ - ls) / dt,
+                 (double)(sb - lsb) * 8.0 / dt / 1000.0, qn, qb / 1024, (long long)qms,
                  atomic_load(&st_dropped), atomic_load(&st_reconnects), atomic_load(&st_congestion));
-            pf = f; pb = b; pa = a; ps = s; psb = sb;
-            last = now;
+            lf = f; lb = b; la = a; ls = s_; lsb = sb;
+            last_log = now;
         }
     }
+    (void)pa;
 
     atomic_store(&g_quit, 1);
     pthread_cond_broadcast(&Q.c);
@@ -468,6 +519,10 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     queue_drain();
     avcap_close(g_cap);
     g_cap = NULL;
+    pthread_mutex_lock(&g_stats_m);
+    g_stats.phase = STREAM_IDLE;
+    g_stats.started_us = 0;
+    pthread_mutex_unlock(&g_stats_m);
     plog("[stream] stopped\n");
     return 0;
 }

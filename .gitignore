@@ -7,3 +7,4 @@ build-env/logs/
 *.log
 __pycache__/
 resultados-ps5/
+src/web_panel.h

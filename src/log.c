@@ -12,6 +12,9 @@
 static FILE *g_fp;
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_t0;
+static char g_path[256];
+static size_t g_written;
+#define LOG_ROTATE_BYTES (4u << 20)
 
 uint64_t mono_us(void) {
     struct timespec ts;
@@ -23,6 +26,8 @@ void log_open(const char *path) {
     pthread_mutex_lock(&g_mtx);
     if (g_fp) fclose(g_fp);
     g_fp = fopen(path, "wb");
+    snprintf(g_path, sizeof(g_path), "%s", path);
+    g_written = 0;
     if (!g_t0) g_t0 = mono_us();
     pthread_mutex_unlock(&g_mtx);
 }
@@ -43,7 +48,19 @@ static void log_line(const char *msg) {
     pthread_mutex_lock(&g_mtx);
     fputs(line, stdout);
     fflush(stdout);
-    if (g_fp) { fputs(line, g_fp); fflush(g_fp); }
+    if (g_fp) {
+        fputs(line, g_fp);
+        fflush(g_fp);
+        g_written += strlen(line);
+        if (g_written > LOG_ROTATE_BYTES && g_path[0]) { /* resident payload: keep the log bounded */
+            char old[270];
+            snprintf(old, sizeof(old), "%s.1", g_path);
+            fclose(g_fp);
+            rename(g_path, old);
+            g_fp = fopen(g_path, "wb");
+            g_written = 0;
+        }
+    }
     pthread_mutex_unlock(&g_mtx);
 }
 

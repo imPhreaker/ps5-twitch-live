@@ -16,6 +16,20 @@ typedef struct stream_cfg {
     const char *dump_path;
 } stream_cfg_t;
 
+enum { STREAM_IDLE = 0, STREAM_STARTING, STREAM_CONNECTING, STREAM_LIVE, STREAM_RECONNECTING };
+
+typedef struct stream_stats {
+    int phase;                  /* STREAM_* */
+    uint64_t started_us;        /* mono_us() when stream_run began, 0 when idle */
+    uint32_t video_kbps, sent_kbps, fps, queue_ms; /* last second */
+    int audio_mode;             /* 0 none, 1 AAC, 2 silence */
+    uint64_t reconnects, overloads, dropped;
+    char last_error[160];       /* last connection error, cleared when live */
+} stream_stats_t;
+
+/* Snapshot of the running stream (thread-safe; zeroed phase when idle). */
+void stream_get_stats(stream_stats_t *out);
+
 /* Runs until *stop becomes non-zero or cfg->seconds elapse. Returns 0, or <0 if the
  * capture could not start. Reconnects to the server on its own. */
 int stream_run(const stream_cfg_t *cfg, volatile int *stop);

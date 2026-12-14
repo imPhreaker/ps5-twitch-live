@@ -1,0 +1,69 @@
+/* Control surface used by the web panel (src/http.c). Implemented in src/control.c on
+ * the PS5 and in tests/fake_control.c on Linux. All functions are thread-safe. */
+#ifndef PTL_CONTROL_H
+#define PTL_CONTROL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Persistent, non-secret settings. The stream key lives in the encrypted vault. */
+typedef struct ptl_settings {
+    char url[256];          /* rtmp:// or rtmps://host[:port]/app */
+    char preset[16];        /* "720p30" | "720p60" | "1080p30" | "1080p60" */
+    uint32_t video_kbps;    /* 500..8000 */
+    uint32_t audio_kbps;    /* 64..160 */
+    uint32_t full_screen;   /* 0/1: include system UI / Home */
+    uint32_t autostart;     /* 0/1: start streaming when the payload loads */
+} ptl_settings_t;
+
+enum {
+    PTL_IDLE = 0,           /* not streaming */
+    PTL_STARTING,           /* opening the capture */
+    PTL_CONNECTING,         /* connecting to the server (first time) */
+    PTL_LIVE,               /* publishing */
+    PTL_RECONNECTING,       /* lost the server, retrying */
+    PTL_ERROR,              /* stopped because of an error (see last_error) */
+};
+
+typedef struct ptl_status {
+    int state;                /* PTL_* */
+    char last_error[160];     /* human-readable, Portuguese, may be empty */
+    uint64_t live_seconds;    /* time since the stream started (0 when idle) */
+    uint32_t video_kbps;      /* encoder output, last 5 s */
+    uint32_t sent_kbps;       /* sent to the server, last 5 s */
+    uint32_t fps;             /* last 5 s */
+    int audio_mode;           /* 0 none, 1 game audio (AAC), 2 silence (no game) */
+    uint64_t reconnects, overloads, dropped;
+    uint32_t queue_ms;
+    int tls;                  /* current/last connection uses rtmps */
+    int tls_verified;         /* certificate verified against the embedded roots */
+    int key_set;              /* a stream key is stored */
+    char key_hint[16];        /* e.g. "****a1b2" (last 4 chars) or "" */
+    ptl_settings_t settings;
+    char version[48];
+} ptl_status_t;
+
+void ctl_get_status(ptl_status_t *out);
+
+/* Validates and saves settings. new_key: NULL or "" keeps the stored key.
+ * Returns 0, or <0 with a Portuguese message in err. Takes effect on the next start. */
+int ctl_save(const ptl_settings_t *s, const char *new_key, char *err, size_t err_cap);
+
+/* Deletes the stored key. */
+int ctl_clear_key(void);
+
+/* Starts / stops streaming. Start fails (with err) without a key or URL, or if already running. */
+int ctl_start(char *err, size_t err_cap);
+int ctl_stop(void);
+
+/* Path of the log file served at /api/log. */
+const char *ctl_log_path(void);
+
+/* ---- core only (src/control.c; not used by http.c) ---- */
+/* Loads settings.ini and the vault from data_dir; imports and deletes legacy_ini (the
+ * phase 2 stream.ini with a plain-text key) when present. Needs tls_init() first. */
+int ctl_init(const char *data_dir, const char *log_path, const char *legacy_ini);
+/* 1 when autostart is on and a key is stored. */
+int ctl_autostart_enabled(void);
+
+#endif
