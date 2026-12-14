@@ -152,7 +152,7 @@ static int connect_timeout(int fd, const struct sockaddr *sa, socklen_t sl, int 
     return 0;
 }
 
-int rtmp_tcp_open(const char *host, int port, int connect_timeout_ms, int io_timeout_ms, rtmp_io_t *out) {
+int rtmp_tcp_connect(const char *host, int port, int connect_timeout_ms, int io_timeout_ms) {
     char portstr[16];
     snprintf(portstr, sizeof(portstr), "%d", port);
     struct addrinfo hints, *res = NULL;
@@ -162,6 +162,7 @@ int rtmp_tcp_open(const char *host, int port, int connect_timeout_ms, int io_tim
     int gr = getaddrinfo(host, portstr, &hints, &res);
     if (gr != 0 || !res) {
         plog("[rtmp] DNS lookup of %s failed: %s", host, gai_strerror(gr));
+        errno = EHOSTUNREACH;
         return -1;
     }
     int fd = -1;
@@ -196,6 +197,13 @@ int rtmp_tcp_open(const char *host, int port, int connect_timeout_ms, int io_tim
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
+    plog("[rtmp] TCP connected");
+    return fd;
+}
+
+int rtmp_tcp_open(const char *host, int port, int connect_timeout_ms, int io_timeout_ms, rtmp_io_t *out) {
+    int fd = rtmp_tcp_connect(host, port, connect_timeout_ms, io_timeout_ms);
+    if (fd < 0) return -1;
     tcp_ctx_t *t = calloc(1, sizeof(*t));
     if (!t) { close(fd); return -1; }
     t->fd = fd;
@@ -204,7 +212,6 @@ int rtmp_tcp_open(const char *host, int port, int connect_timeout_ms, int io_tim
     out->recv = tcp_recv;
     out->readable = tcp_readable;
     out->close = tcp_close;
-    plog("[rtmp] TCP connected");
     return 0;
 }
 
@@ -684,6 +691,9 @@ fail:
     return NULL;
 }
 
+static rtmp_tls_open_fn g_tls_open;
+void rtmp_set_tls_opener(rtmp_tls_open_fn fn) { g_tls_open = fn; }
+
 rtmp_t *rtmp_publish(const char *url, const char *key, const rtmp_opts_t *opts,
                      char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
@@ -692,15 +702,19 @@ rtmp_t *rtmp_publish(const char *url, const char *key, const rtmp_opts_t *opts,
         set_err(err, err_cap, "invalid RTMP URL");
         return NULL;
     }
-    if (!strcmp(u.scheme, "rtmps")) {
-        set_err(err, err_cap, "rtmps not supported yet");
-        plog("[rtmp] rtmps not supported yet");
-        return NULL;
-    }
     int ct = opts && opts->connect_timeout_ms > 0 ? opts->connect_timeout_ms : 5000;
     int it = opts && opts->io_timeout_ms > 0 ? opts->io_timeout_ms : 5000;
     rtmp_io_t io;
     memset(&io, 0, sizeof(io));
+    if (!strcmp(u.scheme, "rtmps")) {
+        if (!g_tls_open) {
+            set_err(err, err_cap, "rtmps not available (no TLS opener)");
+            plog("[rtmp] rtmps requested but no TLS opener registered");
+            return NULL;
+        }
+        if (g_tls_open(u.host, u.port, opts, &io, err, err_cap) != 0) return NULL;
+        return rtmp_publish_io(&u, io, key, opts, err, err_cap);
+    }
     if (rtmp_tcp_open(u.host, u.port, ct, it, &io) != 0) {
         set_err(err, err_cap, "cannot connect to %s:%d (errno=%d %s)", u.host, u.port, errno, strerror(errno));
         return NULL;

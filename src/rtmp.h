@@ -31,6 +31,9 @@ int rtmp_parse_url(const char *url, rtmp_url_t *out);
 /* Plain TCP transport (TCP_NODELAY, send/recv timeouts of io_timeout_ms). Returns 0 or <0. */
 int rtmp_tcp_open(const char *host, int port, int connect_timeout_ms, int io_timeout_ms, rtmp_io_t *out);
 
+/* Same connection setup, returning the raw blocking socket (for TLS). <0 on error (errno set). */
+int rtmp_tcp_connect(const char *host, int port, int connect_timeout_ms, int io_timeout_ms);
+
 typedef struct rtmp rtmp_t;
 
 typedef struct rtmp_opts {
@@ -40,7 +43,12 @@ typedef struct rtmp_opts {
     uint32_t out_chunk_size;/* sent with Set Chunk Size, default 4096 */
 } rtmp_opts_t;
 
-/* Opens the transport (rtmp: TCP; rtmps: returns error until phase 3), does the
+/* Opener for rtmps:// transports (src/tls.c provides tls_open). Without one, rtmps fails. */
+typedef int (*rtmp_tls_open_fn)(const char *host, int port, const rtmp_opts_t *opts, rtmp_io_t *out,
+                                char *err, size_t err_cap);
+void rtmp_set_tls_opener(rtmp_tls_open_fn fn);
+
+/* Opens the transport (rtmp: TCP; rtmps: the registered TLS opener), does the
  * handshake (C0/C1/C2), Set Chunk Size, connect, releaseStream, FCPublish,
  * createStream and publish(key, "live"), and waits for NetStream.Publish.Start.
  * opts may be NULL. On failure returns NULL and a human-readable reason in err. */
