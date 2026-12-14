@@ -1,0 +1,102 @@
+/* In-memory implementation of control.h for Linux tests of src/http.c.
+ * If PTL_FAKE_KEYFILE is set, every ctl_save with a new key writes it to that file
+ * (test hook: lets the test verify URL-decoding round trips). */
+#include "control.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static ptl_settings_t g_set = {"rtmps://ingest.global-contribute.live-video.net/app", "720p30", 3000, 128, 0, 0};
+static char g_key[512];
+static int g_state = PTL_IDLE;
+static char g_log[64];
+
+static void fill_hint(char *out, size_t cap) {
+    size_t n = strlen(g_key);
+    if (!n) { out[0] = 0; return; }
+    snprintf(out, cap, "****%.4s", n > 4 ? g_key + n - 4 : g_key);
+}
+
+void ctl_get_status(ptl_status_t *o) {
+    memset(o, 0, sizeof(*o));
+    pthread_mutex_lock(&g_mu);
+    o->state = g_state;
+    if (g_state == PTL_LIVE) {
+        o->live_seconds = 3725;
+        o->video_kbps = 2950;
+        o->sent_kbps = 3010;
+        o->fps = 30;
+        o->audio_mode = 1;
+        o->tls = 1;
+        o->tls_verified = 1;
+        o->queue_ms = 12;
+    }
+    o->key_set = g_key[0] != 0;
+    fill_hint(o->key_hint, sizeof(o->key_hint));
+    o->settings = g_set;
+    snprintf(o->version, sizeof(o->version), "fake-test \"1\"");
+    pthread_mutex_unlock(&g_mu);
+}
+
+int ctl_save(const ptl_settings_t *s, const char *new_key, char *err, size_t cap) {
+    if (strncmp(s->url, "rtmp://", 7) && strncmp(s->url, "rtmps://", 8)) {
+        snprintf(err, cap, "URL inv\xc3\xa1lida: use rtmp:// ou rtmps://");
+        return -1;
+    }
+    if (s->video_kbps < 500 || s->video_kbps > 8000) {
+        snprintf(err, cap, "Bitrate de v\xc3\xad" "deo fora do limite.");
+        return -1;
+    }
+    pthread_mutex_lock(&g_mu);
+    g_set = *s;
+    if (new_key && *new_key) {
+        snprintf(g_key, sizeof(g_key), "%s", new_key);
+        const char *kf = getenv("PTL_FAKE_KEYFILE");
+        if (kf) {
+            FILE *f = fopen(kf, "wb");
+            if (f) { fwrite(g_key, 1, strlen(g_key), f); fclose(f); }
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+int ctl_clear_key(void) {
+    pthread_mutex_lock(&g_mu);
+    memset(g_key, 0, sizeof(g_key));
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+int ctl_start(char *err, size_t cap) {
+    int rc = 0;
+    pthread_mutex_lock(&g_mu);
+    if (!g_key[0]) { snprintf(err, cap, "Configure a chave da transmiss\xc3\xa3o."); rc = -1; }
+    else if (g_state != PTL_IDLE && g_state != PTL_ERROR) { snprintf(err, cap, "J\xc3\xa1 est\xc3\xa1 transmitindo."); rc = -1; }
+    else g_state = PTL_LIVE;
+    pthread_mutex_unlock(&g_mu);
+    return rc;
+}
+
+int ctl_stop(void) {
+    pthread_mutex_lock(&g_mu);
+    g_state = PTL_IDLE;
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+const char *ctl_log_path(void) {
+    if (!g_log[0]) {
+        strcpy(g_log, "/tmp/ptl_fake_log_XXXXXX");
+        int fd = mkstemp(g_log);
+        if (fd < 0) return NULL;
+        const char *t = "[    0.001] [main] fake log line 1\n[    0.002] [http] fake log line 2\n";
+        if (write(fd, t, strlen(t)) < 0) { /* ignore */ }
+        close(fd);
+    }
+    return g_log;
+}

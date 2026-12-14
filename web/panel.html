@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>PS5 para Twitch</title>
+<style>
+:root{--bg:#0e0e10;--card:#18181b;--line:#2f2f35;--fg:#efeff1;--dim:#adadb8;--acc:#9147ff;--red:#e91916;--ok:#00c853;--warn:#ffb300}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:12px}
+header{display:flex;justify-content:space-between;align-items:baseline;margin:6px 0 12px}
+h1{font-size:1.3rem;margin:0}
+h2{font-size:1rem;margin:0 0 10px;color:var(--dim);font-weight:600}
+.ver{color:var(--dim);font-size:.8rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.badge{display:inline-block;font-size:1.4rem;font-weight:700;padding:6px 16px;border-radius:8px;background:#3a3a40}
+.badge.live{background:var(--red)}
+.badge.error{background:#7a1f1f}
+.badge.wait{background:#7a5a00}
+.badge.off{background:#555}
+.err{color:#ff8a80;margin:8px 0 0;word-break:break-word}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:12px}
+.grid div{font-size:.9rem}
+.grid span{display:block;color:var(--dim);font-size:.75rem}
+.full{grid-column:1/3}
+.btns{display:flex;gap:10px;margin-top:14px}
+button{font:inherit;border:0;border-radius:8px;padding:12px 16px;color:#fff;background:var(--acc);cursor:pointer;min-height:44px}
+button.sec{background:#3a3a40}
+button.danger{background:#7a1f1f}
+button:disabled{opacity:.4;cursor:default}
+.btns button{flex:1}
+label{display:block;margin:12px 0 4px;font-size:.9rem;color:var(--dim)}
+input[type=text],input[type=password],input[type=number],select{width:100%;font:inherit;color:var(--fg);background:#0e0e10;border:1px solid var(--line);border-radius:8px;padding:10px;min-height:44px}
+.row{display:flex;gap:8px}
+.row>*{flex:1}
+.row>button{flex:0 0 auto}
+.chk{display:flex;gap:10px;align-items:flex-start;margin:12px 0;color:var(--fg)}
+.chk input{width:22px;height:22px;margin-top:2px;flex:0 0 auto}
+.msg{margin-top:10px;min-height:1.2em;font-size:.9rem}
+.msg.ok{color:var(--ok)}.msg.bad{color:#ff8a80}
+.note{color:var(--dim);font-size:.8rem;margin-top:10px}
+footer{text-align:center;margin:16px 0;font-size:.85rem}
+a{color:#bf94ff}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main>
+<header><h1>PS5 &rarr; Twitch</h1><span class="ver" id="ver"></span></header>
+
+<section class="card">
+  <div><span class="badge off" id="badge">...</span></div>
+  <div class="err hide" id="lasterr"></div>
+  <div class="grid">
+    <div><span>Tempo ao vivo</span><b id="uptime">--</b></div>
+    <div><span>FPS</span><b id="fps">--</b></div>
+    <div><span>Bitrate enviado</span><b id="sent">--</b></div>
+    <div><span>Bitrate do encoder</span><b id="venc">--</b></div>
+    <div><span>Reconex&otilde;es</span><b id="recon">--</b></div>
+    <div><span>Sobrecargas / descartes</span><b id="drops">--</b></div>
+    <div><span>Fila</span><b id="queue">--</b></div>
+    <div><span>&Aacute;udio</span><b id="audio">--</b></div>
+    <div class="full"><span>Conex&atilde;o</span><b id="conn">--</b></div>
+  </div>
+  <div class="btns">
+    <button id="bstart" disabled>Iniciar</button>
+    <button id="bstop" class="sec" disabled>Parar</button>
+  </div>
+  <div class="msg" id="actmsg"></div>
+</section>
+
+<section class="card">
+  <h2>Configura&ccedil;&otilde;es</h2>
+  <form id="form" autocomplete="off">
+    <label for="server">Servidor</label>
+    <select id="server">
+      <option value="auto">Twitch &mdash; autom&aacute;tico</option>
+      <option value="custom">Personalizado</option>
+    </select>
+    <input type="text" id="url" class="hide" placeholder="rtmps://servidor/app" autocapitalize="off" autocorrect="off" spellcheck="false" style="margin-top:8px">
+
+    <label for="key">Chave da transmiss&atilde;o</label>
+    <div class="row">
+      <input type="password" id="key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="N&atilde;o configurada">
+      <button type="button" class="sec" id="bshow">mostrar</button>
+    </div>
+    <div style="margin-top:8px"><button type="button" class="danger" id="bclear">Apagar chave</button></div>
+
+    <label for="preset">Qualidade</label>
+    <select id="preset">
+      <option value="720p30">720p30 (3000 kbps)</option>
+      <option value="720p60">720p60 (4500 kbps)</option>
+      <option value="1080p30">1080p30 (4500 kbps)</option>
+      <option value="1080p60">1080p60 (6000 kbps)</option>
+    </select>
+
+    <label for="vk">Bitrate de v&iacute;deo (kbps, 500 a 8000)</label>
+    <input type="number" id="vk" min="500" max="8000" step="100" inputmode="numeric">
+
+    <label for="ak">Bitrate de &aacute;udio (kbps)</label>
+    <select id="ak"><option value="96">96</option><option value="128">128</option><option value="160">160</option></select>
+
+    <label class="chk"><input type="checkbox" id="fs"><span>Incluir menus do sistema (tela inteira)</span></label>
+    <label class="chk"><input type="checkbox" id="as"><span>Iniciar a transmiss&atilde;o automaticamente ao carregar o payload</span></label>
+
+    <button type="submit" id="bsave" style="width:100%">Salvar</button>
+    <div class="msg" id="savemsg"></div>
+    <div class="note">As altera&ccedil;&otilde;es valem no pr&oacute;ximo in&iacute;cio.</div>
+  </form>
+</section>
+
+<footer><a href="/api/log" target="_blank" rel="noopener">Ver log</a></footer>
+</main>
+
+<script>
+(function () {
+  var AUTO_URL = 'rtmps://ingest.global-contribute.live-video.net/app';
+  var PRESET_KBPS = {'720p30': 3000, '720p60': 4500, '1080p30': 4500, '1080p60': 6000};
+  var $ = function (id) { return document.getElementById(id); };
+  var populated = false;
+  var lastState = -1;
+
+  function post(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: {'X-PTL': '1', 'Content-Type': 'application/x-www-form-urlencoded'},
+      body: body || ''
+    }).then(function (r) { return r.json(); });
+  }
+
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function hms(s) {
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return pad(h) + ':' + pad(m) + ':' + pad(s % 60);
+  }
+  function setMsg(el, text, ok) {
+    el.textContent = text || '';
+    el.className = 'msg ' + (text ? (ok ? 'ok' : 'bad') : '');
+  }
+
+  var BADGES = [
+    ['Parado', 'off'], ['Iniciando', 'wait'], ['Conectando', 'wait'],
+    ['AO VIVO', 'live'], ['Reconectando', 'wait'], ['Erro', 'error']
+  ];
+
+  function showOffline() {
+    var b = $('badge');
+    b.textContent = 'Sem conexão com o PS5';
+    b.className = 'badge error';
+    $('bstart').disabled = true;
+    $('bstop').disabled = true;
+  }
+
+  function fillForm(s, st) {
+    var custom = s.url && s.url !== AUTO_URL;
+    $('server').value = custom ? 'custom' : 'auto';
+    $('url').value = custom ? s.url : '';
+    $('url').className = custom ? '' : 'hide';
+    if (PRESET_KBPS[s.preset]) $('preset').value = s.preset;
+    $('vk').value = s.video_kbps;
+    $('ak').value = String(s.audio_kbps);
+    $('fs').checked = !!s.full_screen;
+    $('as').checked = !!s.autostart;
+  }
+
+  function render(st) {
+    var b = BADGES[st.state] || BADGES[0];
+    $('badge').textContent = b[0];
+    $('badge').className = 'badge ' + b[1];
+    $('ver').textContent = st.version ? 'v' + st.version : '';
+    var e = $('lasterr');
+    if (st.last_error) { e.textContent = st.last_error; e.className = 'err'; } else { e.className = 'err hide'; }
+    var on = st.state === 3 || st.state === 4;
+    $('uptime').textContent = st.state === 0 ? '--' : hms(st.live_seconds);
+    $('fps').textContent = on ? st.fps : '--';
+    $('sent').textContent = on ? st.sent_kbps + ' kbps' : '--';
+    $('venc').textContent = on ? st.video_kbps + ' kbps' : '--';
+    $('recon').textContent = st.reconnects;
+    $('drops').textContent = st.overloads + ' / ' + st.dropped;
+    $('queue').textContent = on ? st.queue_ms + ' ms' : '--';
+    $('audio').textContent = st.audio_mode === 1 ? 'Áudio do jogo' :
+      (st.audio_mode === 2 ? 'Silêncio — nenhum jogo aberto' : '—');
+    var c = '—';
+    if (st.state !== 0) {
+      if (st.tls && st.tls_verified) c = 'RTMPS com certificado verificado ✔';
+      else if (st.tls) c = 'RTMPS sem verificação ⚠';
+      else c = 'RTMP sem criptografia ⚠';
+    }
+    $('conn').textContent = c;
+    var idle = st.state === 0 || st.state === 5;
+    $('bstart').disabled = !idle;
+    $('bstop').disabled = idle;
+    $('key').placeholder = st.key_set ?
+      'Configurada (' + st.key_hint + ') — deixe em branco para manter' : 'Não configurada';
+    $('bclear').disabled = !st.key_set;
+    if (!populated) { fillForm(st.settings, st); populated = true; }
+    lastState = st.state;
+  }
+
+  function poll() {
+    fetch('/api/status', {cache: 'no-store'}).then(function (r) { return r.json(); })
+      .then(render).catch(showOffline);
+  }
+
+  $('bstart').onclick = function () {
+    setMsg($('actmsg'), '');
+    $('bstart').disabled = true;
+    post('/api/start').then(function (j) {
+      if (!j.ok) setMsg($('actmsg'), j.error || 'Falha ao iniciar.', false);
+      poll();
+    }).catch(function () { setMsg($('actmsg'), 'Sem conexão com o PS5.', false); });
+  };
+  $('bstop').onclick = function () {
+    setMsg($('actmsg'), '');
+    $('bstop').disabled = true;
+    post('/api/stop').then(function (j) {
+      if (!j.ok) setMsg($('actmsg'), j.error || 'Falha ao parar.', false);
+      poll();
+    }).catch(function () { setMsg($('actmsg'), 'Sem conexão com o PS5.', false); });
+  };
+
+  $('server').onchange = function () {
+    $('url').className = $('server').value === 'custom' ? '' : 'hide';
+  };
+  $('preset').onchange = function () {
+    var k = PRESET_KBPS[$('preset').value];
+    if (k) $('vk').value = k;
+  };
+  $('bshow').onclick = function () {
+    var k = $('key'), show = k.type === 'password';
+    k.type = show ? 'text' : 'password';
+    $('bshow').textContent = show ? 'ocultar' : 'mostrar';
+  };
+  $('bclear').onclick = function () {
+    if (!confirm('Apagar a chave da transmissão guardada no PS5?')) return;
+    post('/api/key/clear').then(function (j) {
+      setMsg($('savemsg'), j.ok ? 'Chave apagada.' : (j.error || 'Falha ao apagar.'), !!j.ok);
+      $('key').value = '';
+      poll();
+    }).catch(function () { setMsg($('savemsg'), 'Sem conexão com o PS5.', false); });
+  };
+
+  $('form').onsubmit = function (ev) {
+    ev.preventDefault();
+    var url = $('server').value === 'custom' ? $('url').value.trim() : AUTO_URL;
+    var p = new URLSearchParams();
+    p.set('url', url);
+    p.set('key', $('key').value);
+    p.set('preset', $('preset').value);
+    p.set('video_kbps', $('vk').value);
+    p.set('audio_kbps', $('ak').value);
+    p.set('full_screen', $('fs').checked ? '1' : '0');
+    p.set('autostart', $('as').checked ? '1' : '0');
+    $('bsave').disabled = true;
+    post('/api/settings', p.toString()).then(function (j) {
+      if (j.ok) { $('key').value = ''; setMsg($('savemsg'), 'Configurações salvas.', true); }
+      else setMsg($('savemsg'), j.error || 'Não foi possível salvar.', false);
+      poll();
+    }).catch(function () {
+      setMsg($('savemsg'), 'Sem conexão com o PS5.', false);
+    }).then(function () { $('bsave').disabled = false; });
+  };
+
+  poll();
+  setInterval(poll, 1000);
+})();
+</script>
+</body>
+</html>
