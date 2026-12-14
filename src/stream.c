@@ -332,7 +332,7 @@ static void *sender_thread(void *arg) {
             if (!conn) {
                 plog("[rtmp] connect failed: %s; retry in %d s\n", err, backoff_s);
                 next_connect = mono_us() + (uint64_t)backoff_s * 1000000ULL;
-                backoff_s = backoff_s * 2 > 30 ? 30 : backoff_s * 2;
+                backoff_s = backoff_s * 2 > 10 ? 10 : backoff_s * 2; /* LAN and Twitch: retry at least every 10 s */
                 queue_drain();
                 continue;
             }
