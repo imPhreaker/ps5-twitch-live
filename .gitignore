@@ -6,3 +6,4 @@ build-env/logs/
 *.flv
 *.log
 __pycache__/
+resultados-ps5/
