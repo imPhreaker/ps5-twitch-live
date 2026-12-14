@@ -9,7 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash ca-certificates wget unzip git make cmake ninja-build meson pkg-config \
         clang-20 lld-20 llvm-20 binutils python3 python3-pyelftools file \
-        gcc libc6-dev ffmpeg \
+        gcc libc6-dev ffmpeg libssl-dev openssl \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/ld.lld-20 /usr/local/bin/ld.lld \
     && ln -sf /usr/bin/llvm-objcopy-20 /usr/local/bin/llvm-objcopy \
