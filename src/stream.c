@@ -1,0 +1,473 @@
+/* Capture -> FLV -> RTMP pipeline.
+ *
+ * video thread : ReadVideo -> FLV AVC body -> queue      (requests an IDR every 2 s)
+ * audio thread : hardware AAC (OpenAudio format 1) -> FLV AAC body -> queue;
+ *                while no game runs (OpenAudio busy) it sends silent AAC frames
+ * sender thread: owns the RTMP connection, (re)connects, sends headers, drops
+ *                everything until a keyframe after each (re)connect or overload.
+ *
+ * Timestamps: video and audio info+0x08 are PTS on one 240 kHz clock (phase 1).
+ * FLV ms = (pts - base) / 240, where base is the first keyframe of each connection. */
+#include "stream.h"
+
+#include "avcap.h"
+#include "bytebuf.h"
+#include "flv.h"
+#include "h264.h"
+#include "log.h"
+#include "rtmp.h"
+#include "version.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define AVCAP_AUDIO_AAC   1u      /* phase 1: format 1 = raw AAC-LC 48 kHz stereo */
+#define HW_HZ             240000u /* Avcap2 PTS clock */
+#define AAC_FRAME_TICKS   5120u   /* 1024 samples at 48 kHz in 240 kHz ticks */
+#define IDR_INTERVAL_TICKS (2u * HW_HZ)
+#define IDR_EARLY_TICKS   6000u   /* ask 25 ms early: the IDR arrives 1-2 frames later */
+#define QUEUE_MAX_MS      4000
+#define QUEUE_MAX_BYTES   (16u << 20)
+
+/* Silent AAC-LC stereo frame (ffmpeg aac encoder, decodes to -91 dB). */
+static const uint8_t AAC_SILENCE[] = { 0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c };
+
+/* ---- packet queue ------------------------------------------------------------- */
+typedef struct pkt {
+    struct pkt *next;
+    uint8_t type;
+    uint8_t key;
+    int64_t ts_ms; /* absolute: pts / 240 */
+    size_t len;
+    uint8_t data[];
+} pkt_t;
+
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    pkt_t *head, *tail;
+    size_t bytes;
+    unsigned count;
+} Q = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0 };
+
+static const stream_cfg_t *g_cfg;
+static avcap_t *g_cap;
+static volatile int *g_stop;
+static atomic_int g_quit;          /* internal stop for worker threads */
+static atomic_int g_want_idr;      /* sender asks the video thread for an IDR */
+static atomic_int g_flushed;       /* queue was flushed: sender must wait for a keyframe */
+
+/* clock mapping, updated by the video thread */
+static pthread_mutex_t g_clk_m = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_clk_pts, g_clk_mono;
+
+/* stats */
+static atomic_ullong st_v_frames, st_v_bytes, st_v_idr, st_a_pkts, st_a_silence, st_sent_bytes;
+static atomic_ullong st_dropped, st_reconnects, st_congestion;
+static atomic_int st_connected, st_audio_live;
+
+static int stopping(void) { return atomic_load(&g_quit) || (g_stop && *g_stop); }
+
+static void queue_drain_locked(void) {
+    while (Q.head) {
+        pkt_t *p = Q.head;
+        Q.head = p->next;
+        free(p);
+        atomic_fetch_add(&st_dropped, 1);
+    }
+    Q.tail = NULL;
+    Q.bytes = 0;
+    Q.count = 0;
+}
+
+static void queue_drain(void) {
+    pthread_mutex_lock(&Q.m);
+    queue_drain_locked();
+    pthread_mutex_unlock(&Q.m);
+}
+
+static void enqueue(uint8_t type, int key, int64_t ts_ms, const bytebuf_t *body) {
+    pkt_t *p = malloc(sizeof(*p) + body->len);
+    if (!p) return;
+    p->next = NULL;
+    p->type = type;
+    p->key = (uint8_t)key;
+    p->ts_ms = ts_ms;
+    p->len = body->len;
+    memcpy(p->data, body->p, body->len);
+
+    pthread_mutex_lock(&Q.m);
+    if (Q.head && (Q.bytes > QUEUE_MAX_BYTES || ts_ms - Q.head->ts_ms > QUEUE_MAX_MS)) {
+        unsigned n = Q.count;
+        queue_drain_locked();
+        atomic_store(&g_flushed, 1);
+        atomic_store(&g_want_idr, 1);
+        unsigned long long c = atomic_fetch_add(&st_congestion, 1) + 1;
+        plog("[queue] overload (>%d ms or >%u MB queued): dropped %u packets, waiting for a keyframe (#%llu)\n",
+             QUEUE_MAX_MS, QUEUE_MAX_BYTES >> 20, n, c);
+    }
+    if (Q.tail) Q.tail->next = p; else Q.head = p;
+    Q.tail = p;
+    Q.bytes += p->len;
+    Q.count++;
+    pthread_cond_signal(&Q.c);
+    pthread_mutex_unlock(&Q.m);
+}
+
+static pkt_t *dequeue(int timeout_ms) {
+    pthread_mutex_lock(&Q.m);
+    if (!Q.head) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (long)timeout_ms * 1000000L;
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+        pthread_cond_timedwait(&Q.c, &Q.m, &ts);
+    }
+    pkt_t *p = Q.head;
+    if (p) {
+        Q.head = p->next;
+        if (!Q.head) Q.tail = NULL;
+        Q.bytes -= p->len;
+        Q.count--;
+    }
+    pthread_mutex_unlock(&Q.m);
+    return p;
+}
+
+static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+/* ---- video ------------------------------------------------------------------- */
+static void *video_thread(void *arg) {
+    (void)arg;
+    bytebuf_t bb;
+    bb_init(&bb);
+    h264_nal_t nals[32];
+    uint64_t last_idr_pts = 0, req_pts = 0, privacy = 0;
+    int errors = 0;
+
+    plog("[video] thread started\n");
+    while (!stopping()) {
+        uint8_t info[AVCAP_VINFO_SIZE];
+        const uint8_t *data = NULL;
+        int n = avcap_read_video(g_cap, &data, info);
+        if (n == AVCAP_ERR_PRIVACY) {
+            if (privacy++ % 600 == 0) plog("[video] privacy-guarded screen (%llu frames skipped)\n",
+                                           (unsigned long long)privacy);
+            usleep(10000);
+            continue;
+        }
+        if (n < 0) {
+            plog("[video] ReadVideo error %#x\n", n);
+            if (++errors >= 50) { plog("[video] too many errors, stopping\n"); atomic_store(&g_quit, 1); break; }
+            usleep(20000);
+            continue;
+        }
+        errors = 0;
+        if (n == 0) continue;
+
+        uint64_t pts = rd64(info + 0x08);
+        pthread_mutex_lock(&g_clk_m);
+        g_clk_pts = pts;
+        g_clk_mono = mono_us();
+        pthread_mutex_unlock(&g_clk_m);
+
+        int idr = 0, cnt = h264_split_annexb(data, (size_t)n, nals, 32);
+        for (int i = 0; i < cnt && i < 32; i++) if (nals[i].type == H264_NAL_IDR) idr = 1;
+
+        if (idr) {
+            last_idr_pts = pts;
+            req_pts = 0;
+            atomic_fetch_add(&st_v_idr, 1);
+        }
+        int want = atomic_exchange(&g_want_idr, 0);
+        if (req_pts && pts - req_pts > HW_HZ / 4) req_pts = 0; /* request lost: allow another */
+        if (!req_pts && (want || !last_idr_pts || pts - last_idr_pts >= IDR_INTERVAL_TICKS - IDR_EARLY_TICKS)) {
+            avcap_request_keyframe(g_cap);
+            req_pts = pts;
+        }
+
+        if (flv_avc_frame(&bb, data, (size_t)n, idr, 0) == 0)
+            enqueue(FLV_TAG_VIDEO, idr, (int64_t)(pts / (HW_HZ / 1000)), &bb);
+        atomic_fetch_add(&st_v_frames, 1);
+        atomic_fetch_add(&st_v_bytes, (unsigned long long)n);
+    }
+    bb_free(&bb);
+    plog("[video] thread stopped\n");
+    return NULL;
+}
+
+/* ---- audio ------------------------------------------------------------------- */
+static int clock_now(uint64_t *ticks) {
+    pthread_mutex_lock(&g_clk_m);
+    uint64_t p = g_clk_pts, m = g_clk_mono;
+    pthread_mutex_unlock(&g_clk_m);
+    if (!p) return -1;
+    *ticks = p + (mono_us() - m) * (HW_HZ / 1000) / 1000;
+    return 0;
+}
+
+static void *audio_thread(void *arg) {
+    (void)arg;
+    bytebuf_t bb;
+    bb_init(&bb);
+    int aac_open = 0, busy_logged = 0;
+    uint64_t next_try = 0, last_ticks = 0, silence_next = 0, real_pkts = 0;
+    const uint32_t bps = g_cfg->audio_kbps * 1000u;
+
+    plog("[audio] thread started (hardware AAC %u kbps; silence while no game runs)\n", g_cfg->audio_kbps);
+    while (!stopping()) {
+        uint64_t now = mono_us();
+        if (!aac_open && now >= next_try) {
+            int rc = avcap_audio_open(g_cap, AVCAP_AUDIO_AAC, bps);
+            if (rc == 0) {
+                aac_open = 1;
+                busy_logged = 0;
+                silence_next = 0;
+                real_pkts = 0;
+                atomic_store(&st_audio_live, 1);
+                plog("[audio] hardware AAC opened (%u bps)\n", bps);
+            } else {
+                if (rc != AVCAP_ERR_BUSY || !busy_logged)
+                    plog("[audio] OpenAudio(AAC) -> %#x%s; sending silence, retrying\n", rc,
+                         rc == AVCAP_ERR_BUSY ? " (busy: no game running)" : "");
+                if (rc == AVCAP_ERR_BUSY) busy_logged = 1;
+                next_try = now + (rc == AVCAP_ERR_BUSY ? 2000000ULL : 10000000ULL);
+            }
+        }
+
+        if (aac_open) {
+            uint8_t info[AVCAP_AINFO_SIZE];
+            const uint8_t *data = NULL;
+            int n = avcap_read_audio(g_cap, &data, info);
+            if (n < 0) {
+                plog("[audio] ReadAudio error %#x after %llu packets; back to silence\n", n,
+                     (unsigned long long)real_pkts);
+                avcap_audio_close(g_cap);
+                aac_open = 0;
+                atomic_store(&st_audio_live, 0);
+                next_try = mono_us() + 2000000ULL;
+                continue;
+            }
+            if (n == 0) continue;
+            uint64_t ticks = rd64(info + 0x08);
+            if (real_pkts++ < 3) plog("[audio] AAC packet %d B pts=%llu\n", n, (unsigned long long)ticks);
+            if (last_ticks && ticks <= last_ticks) continue; /* already covered by silence */
+            if (flv_aac_frame(&bb, data, (size_t)n) == 0)
+                enqueue(FLV_TAG_AUDIO, 0, (int64_t)(ticks / (HW_HZ / 1000)), &bb);
+            last_ticks = ticks;
+            atomic_fetch_add(&st_a_pkts, 1);
+            continue;
+        }
+
+        /* silence, paced on the video clock */
+        uint64_t est;
+        if (clock_now(&est) != 0) { usleep(20000); continue; }
+        if (!silence_next) silence_next = last_ticks ? last_ticks + AAC_FRAME_TICKS : est;
+        if (silence_next + HW_HZ / 2 < est) silence_next = est; /* long gap: jump ahead */
+        if (silence_next <= est) {
+            if (flv_aac_frame(&bb, AAC_SILENCE, sizeof(AAC_SILENCE)) == 0)
+                enqueue(FLV_TAG_AUDIO, 0, (int64_t)(silence_next / (HW_HZ / 1000)), &bb);
+            last_ticks = silence_next;
+            silence_next += AAC_FRAME_TICKS;
+            atomic_fetch_add(&st_a_silence, 1);
+        } else {
+            uint64_t wait_us = (silence_next - est) * 1000ULL / (HW_HZ / 1000);
+            usleep((useconds_t)(wait_us > 25000 ? 25000 : wait_us));
+        }
+    }
+    if (aac_open) avcap_audio_close(g_cap);
+    bb_free(&bb);
+    plog("[audio] thread stopped\n");
+    return NULL;
+}
+
+/* ---- sender ------------------------------------------------------------------ */
+static int send_headers(rtmp_t *r, flv_file_t *dump) {
+    const uint8_t *sps, *pps;
+    size_t sl, pl;
+    avcap_get_sps_pps(g_cap, &sps, &sl, &pps, &pl);
+    flv_meta_t m = {
+        g_cfg->width, g_cfg->height, g_cfg->fps >= 60 ? 59.94 : 29.97,
+        g_cfg->video_kbps, g_cfg->audio_kbps, 48000, 2, 1, "ps5-twitch-live " PTL_VERSION
+    };
+    bytebuf_t bb;
+    bb_init(&bb);
+    int rc = 0;
+    if (flv_setdataframe(&bb, &m) || rtmp_send(r, FLV_TAG_SCRIPT, 0, bb.p, bb.len)) rc = -1;
+    if (!rc && dump && flv_onmetadata(&bb, &m) == 0) flv_file_write(dump, FLV_TAG_SCRIPT, 0, bb.p, bb.len);
+    if (!rc && (flv_avc_seq_header(&bb, sps, sl, pps, pl) || rtmp_send(r, FLV_TAG_VIDEO, 0, bb.p, bb.len))) rc = -2;
+    if (!rc && dump) flv_file_write(dump, FLV_TAG_VIDEO, 0, bb.p, bb.len);
+    if (!rc && (flv_aac_seq_header(&bb, 48000, 2) || rtmp_send(r, FLV_TAG_AUDIO, 0, bb.p, bb.len))) rc = -3;
+    if (!rc && dump) flv_file_write(dump, FLV_TAG_AUDIO, 0, bb.p, bb.len);
+    bb_free(&bb);
+    if (rc) plog("[stream] sending headers failed (%d)\n", rc);
+    else plog("[stream] sent metadata + AVC (SPS %zu B, PPS %zu B) + AAC sequence headers\n", sl, pl);
+    return rc;
+}
+
+static void *sender_thread(void *arg) {
+    (void)arg;
+    rtmp_t *conn = NULL;
+    flv_file_t *dump = NULL;
+    int dump_done = 0, waiting_key = 1, backoff_s = 2;
+    unsigned connections = 0, attempts = 0;
+    uint64_t next_connect = 0;
+    int64_t base_ms = 0, last_v = -1, last_a = -1;
+    rtmp_opts_t opts = { 5000, 5000, 8000, 4096 };
+
+    plog("[stream] sender started, target %s key=<%zu chars>\n", g_cfg->url, strlen(g_cfg->key));
+    while (!stopping()) {
+        if (!conn) {
+            uint64_t now = mono_us();
+            if (now < next_connect) { queue_drain(); usleep(100000); continue; }
+            char err[256] = "";
+            attempts++;
+            plog("[rtmp] connecting (attempt %u)...\n", attempts);
+            conn = rtmp_publish(g_cfg->url, g_cfg->key, &opts, err, sizeof(err));
+            if (!conn) {
+                plog("[rtmp] connect failed: %s; retry in %d s\n", err, backoff_s);
+                next_connect = mono_us() + (uint64_t)backoff_s * 1000000ULL;
+                backoff_s = backoff_s * 2 > 30 ? 30 : backoff_s * 2;
+                queue_drain();
+                continue;
+            }
+            connections++;
+            backoff_s = 2;
+            if (connections > 1) atomic_fetch_add(&st_reconnects, 1);
+            if (connections == 1 && g_cfg->dump_flv_s && g_cfg->dump_path) {
+                dump = flv_file_open(g_cfg->dump_path, 1, 1);
+                plog("[flv] dump %s for %u s: %s\n", g_cfg->dump_path, g_cfg->dump_flv_s, dump ? "open" : "FAILED");
+            }
+            if (send_headers(conn, dump) != 0) {
+                rtmp_close(conn);
+                conn = NULL;
+                next_connect = mono_us() + 2000000ULL;
+                continue;
+            }
+            atomic_store(&st_connected, 1);
+            plog("[stream] LIVE (connection #%u); waiting for a keyframe\n", connections);
+            queue_drain();
+            waiting_key = 1;
+            atomic_store(&g_flushed, 0);
+            atomic_store(&g_want_idr, 1);
+        }
+
+        if (rtmp_poll(conn) < 0) {
+            plog("[rtmp] server closed the connection; reconnecting\n");
+            goto drop_conn;
+        }
+        if (atomic_exchange(&g_flushed, 0)) waiting_key = 1;
+
+        pkt_t *p = dequeue(100);
+        if (!p) continue;
+        if (waiting_key) {
+            if (p->type != FLV_TAG_VIDEO || !p->key) { free(p); atomic_fetch_add(&st_dropped, 1); continue; }
+            waiting_key = 0;
+            base_ms = p->ts_ms;
+            last_v = last_a = -1;
+            plog("[stream] keyframe found, timeline base reset\n");
+        }
+        int64_t rel = p->ts_ms - base_ms;
+        int64_t *last = p->type == FLV_TAG_VIDEO ? &last_v : &last_a;
+        if (rel < 0 || rel < *last) { free(p); atomic_fetch_add(&st_dropped, 1); continue; }
+        *last = rel;
+
+        if (dump && !dump_done) {
+            if (rel < (int64_t)g_cfg->dump_flv_s * 1000) {
+                flv_file_write(dump, p->type, (uint32_t)rel, p->data, p->len);
+            } else {
+                flv_file_close(dump);
+                dump = NULL;
+                dump_done = 1;
+                plog("[flv] dump closed after %u s\n", g_cfg->dump_flv_s);
+            }
+        }
+
+        int rc = rtmp_send(conn, p->type, (uint32_t)rel, p->data, p->len);
+        if (rc == 0) atomic_fetch_add(&st_sent_bytes, p->len);
+        free(p);
+        if (rc == 0) continue;
+        plog("[rtmp] send failed (%d); reconnecting\n", rc);
+drop_conn:
+        if (dump) { flv_file_close(dump); dump = NULL; dump_done = 1; plog("[flv] dump closed (connection lost)\n"); }
+        rtmp_close(conn);
+        conn = NULL;
+        atomic_store(&st_connected, 0);
+        next_connect = mono_us() + 1000000ULL;
+    }
+    if (dump) { flv_file_close(dump); plog("[flv] dump closed\n"); }
+    if (conn) rtmp_close(conn);
+    atomic_store(&st_connected, 0);
+    plog("[stream] sender stopped (%u connections, %u attempts)\n", connections, attempts);
+    return NULL;
+}
+
+/* ---- run --------------------------------------------------------------------- */
+int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
+    g_cfg = cfg;
+    g_stop = stop;
+    atomic_store(&g_quit, 0);
+
+    if (avcap_global_init() != 0) return -1;
+    avcap_cfg_t ac = { cfg->width, cfg->height, cfg->fps, cfg->video_kbps * 1000u, cfg->full_screen };
+    g_cap = avcap_open(&ac);
+    if (!g_cap) return -2;
+
+    pthread_t vt, at, st;
+    int v_ok = pthread_create(&vt, NULL, video_thread, NULL) == 0;
+    int a_ok = pthread_create(&at, NULL, audio_thread, NULL) == 0;
+    int s_ok = pthread_create(&st, NULL, sender_thread, NULL) == 0;
+    if (!v_ok || !a_ok || !s_ok) {
+        plog("[stream] thread creation failed\n");
+        atomic_store(&g_quit, 1);
+    }
+
+    uint64_t t0 = mono_us(), last = t0;
+    unsigned long long pf = 0, pb = 0, pa = 0, ps = 0, psb = 0;
+    while (!stopping()) {
+        usleep(250000);
+        uint64_t now = mono_us();
+        if (cfg->seconds && now - t0 >= (uint64_t)cfg->seconds * 1000000ULL) {
+            plog("[stream] %u s elapsed, stopping\n", cfg->seconds);
+            break;
+        }
+        if (now - last >= 5000000ULL) {
+            double dt = (double)(now - last) / 1e6;
+            unsigned long long f = atomic_load(&st_v_frames), b = atomic_load(&st_v_bytes);
+            unsigned long long a = atomic_load(&st_a_pkts), s = atomic_load(&st_a_silence);
+            unsigned long long sb = atomic_load(&st_sent_bytes);
+            pthread_mutex_lock(&Q.m);
+            unsigned qn = Q.count;
+            size_t qb = Q.bytes;
+            int64_t qms = (Q.head && Q.tail) ? Q.tail->ts_ms - Q.head->ts_ms : 0;
+            pthread_mutex_unlock(&Q.m);
+            plog("[stream] %s | video %.1f fps %.0f kbps idr=%llu | audio %s %.1f pkt/s (silence %.1f/s) | "
+                 "sent %.0f kbps | queue %u pkts %zu KB %lld ms | dropped %llu reconnects %llu overloads %llu\n",
+                 atomic_load(&st_connected) ? "LIVE" : "OFFLINE",
+                 (double)(f - pf) / dt, (double)(b - pb) * 8.0 / dt / 1000.0, atomic_load(&st_v_idr),
+                 atomic_load(&st_audio_live) ? "AAC" : "silence", (double)(a - pa) / dt, (double)(s - ps) / dt,
+                 (double)(sb - psb) * 8.0 / dt / 1000.0, qn, qb / 1024, (long long)qms,
+                 atomic_load(&st_dropped), atomic_load(&st_reconnects), atomic_load(&st_congestion));
+            pf = f; pb = b; pa = a; ps = s; psb = sb;
+            last = now;
+        }
+    }
+
+    atomic_store(&g_quit, 1);
+    pthread_cond_broadcast(&Q.c);
+    if (s_ok) pthread_join(st, NULL);
+    if (v_ok) pthread_join(vt, NULL); /* ReadVideo returns within one frame */
+    /* ReadAudio blocks up to one packet (21 ms) while a game runs; with no game the
+     * audio thread only sleeps, so joining is safe. */
+    if (a_ok) pthread_join(at, NULL);
+    queue_drain();
+    avcap_close(g_cap);
+    g_cap = NULL;
+    plog("[stream] stopped\n");
+    return 0;
+}

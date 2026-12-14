@@ -17,7 +17,7 @@ if [ -n "$(git -C "$ROOT" status --porcelain -- src 2>/dev/null)" ]; then GIT_SH
 CFLAGS="-Wall -Wextra -O2 -DPTL_GIT_SHA=\"$GIT_SHA\" -I$HERE"
 
 OBJS=()
-for f in main log avcap h264; do
+for f in main capture_test stream log avcap h264 amf flv rtmp; do
     "$CC" $CFLAGS -c "$HERE/$f.c" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done

@@ -1,4 +1,4 @@
-/* ps5-twitch-live — phase 1: isolated capture test.
+/* ps5-twitch-live — phase 1 capture test (runs when no stream.ini exists).
  *
  * Captures hardware H.264 + PCM audio for N seconds into /data/ps5-twitch-live/:
  *   capture.h264        Annex-B elementary stream (SPS/PPS added before IDRs when missing)
@@ -13,6 +13,7 @@
 #include "h264.h"
 #include "log.h"
 #include "version.h"
+#include "capture_test.h"
 
 #include <errno.h>
 #include <math.h>
@@ -460,9 +461,7 @@ static int wait_flag(atomic_int *flag, int ms) {
     return atomic_load(flag);
 }
 
-int main(void) {
-    mkdir(DATA_DIR, 0755);
-    log_open(LOG_PATH);
+int capture_test_run(void) {
     plog("[main] ps5-twitch-live %s phase-1 capture test, pid %d\n", PTL_VERSION_FULL, (int)getpid());
     load_ini();
     plog("[main] settings: %ux%u@%u %u kbps, %u s, full_screen=%u, force_idr_after_s=%u, "
@@ -527,6 +526,5 @@ int main(void) {
     if (vdone && adone) avcap_close(g_cap);
     notify("ps5-twitch-live: captura concluida. Arquivos em %s", DATA_DIR);
     plog("[main] done\n");
-    log_close();
     return 0;
 }
