@@ -21,4 +21,5 @@ fail=0
 "$T/test_h264" "$T/main_nob.h264"  1280 720  77  0 3 || fail=1
 "$T/test_h264" "$T/high_b.h264"    1920 1080 100 1 2 || fail=1
 "$T/test_h264" "$T/base_crop.h264" 1920 1080 66  0 2 || fail=1
+bash "$ROOT/tests/test_flv.sh" > /tmp/ptl-tests/flv.log 2>&1 && echo "test_flv: PASS" || { echo "test_flv: FAIL"; tail -20 /tmp/ptl-tests/flv.log; fail=1; }
 [ $fail = 0 ] && echo "ALL TESTS PASSED" || { echo "SOME TESTS FAILED"; exit 1; }
