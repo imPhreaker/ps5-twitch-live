@@ -12,6 +12,10 @@ um painel web no celular ou no PC.
 - Sem jogo aberto, mostra a tela do sistema em vez de tela preta.
 - **Gravação local** da live (VOD) no SSD interno, no M.2 de expansão, num HD externo ou pendrive.
 - Ao voltar do modo de repouso, a live é encerrada (não volta a transmitir sozinha).
+- **Servidor mais próximo**: mede a latência de todos os servidores da Twitch e mostra o melhor.
+- **Segundo destino** simultâneo (ex.: YouTube), com reconexão independente.
+- **Categoria automática na Twitch** com o jogo aberto (conexão pela sua conta, via código).
+- **Senha opcional no painel.**
 - Chave da transmissão guardada criptografada e presa ao console.
 
 ## Instalação
@@ -49,6 +53,25 @@ captura produz, mesmo o que a rede descarta, e continua mesmo se a conexão com 
 Sem nenhum jogo aberto, a live segue com áudio em silêncio. A troca de jogo causa um corte
 de 1–2 s no vídeo.
 
+**Servidor mais próximo:** em Transmissão, "Testar servidores" lista os servidores da Twitch do
+mais rápido ao mais lento; toque em um para usá-lo.
+
+**Segundo destino:** em "Segundo destino", informe a URL (`rtmp://` ou `rtmps://`) e a chave do
+outro serviço. Cada destino reconecta sozinho; se um cair, o outro segue. Dobra o upload: use cabo.
+
+**Categoria automática:** a Twitch exige um app seu. Em dev.twitch.tv/console/apps crie um app
+(tipo de cliente **Público**, URL de redirecionamento `http://localhost`), copie o Client ID para
+"Conta da Twitch" no painel, salve e toque em **Conectar**: o painel mostra um código para digitar
+em twitch.tv/activate. O payload nunca vê sua senha; os tokens ficam criptografados no console.
+Com "Trocar a categoria da live para o jogo aberto", a categoria muda quando você troca de jogo.
+
+**Senha do painel:** em "Segurança". Sem a senha, o painel pede login (a sessão dura 30 dias
+no navegador).
+
+**Microfone (experimental):** "Testar microfone" verifica se o payload consegue abrir o microfone
+do controle e grava 3 s em `mic_probe.wav`. Só roda com a live parada; se travar o payload, o
+teste fica bloqueado automaticamente no próximo início. O microfone ainda não vai para a live.
+
 **Teste sem aparecer ao vivo:** acrescente `?bandwidthtest=true` ao final da chave. A Twitch
 recebe e mede o sinal (veja no Twitch Inspector), mas não exibe a live.
 
@@ -72,8 +95,8 @@ Para testar na rede local: [docs/mediamtx.md](docs/mediamtx.md).
 - **Encerrar o payload**: rodapé do painel → "Encerrar payload".
 
 Arquivos em `/data/ps5-twitch-live/`: `settings.ini` (configurações), `vault.bin` (chave,
-AES-256-GCM), logs. Segurança: o painel não tem senha — qualquer pessoa na sua rede local
-pode iniciar/parar ou trocar a chave (nunca lê-la de volta).
+AES-256-GCM), logs. Segurança: sem senha definida, qualquer pessoa na sua rede local pode
+iniciar/parar ou trocar a chave (nunca lê-la de volta); defina uma em "Segurança".
 
 ## Compilação
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0-rc1 — 2026-12-15
+
+- Ao abrir um jogo, a captura é reaberta uma só vez, já no modo certo (antes eram duas, ~2 s).
+- "Testar servidores": lista os servidores de ingest da Twitch com a latência medida do console.
+- Segundo destino simultâneo, com fila e reconexão próprias; o bitrate adaptativo considera o
+  destino mais lento; o principal não é afetado se o segundo cair.
+- Conta da Twitch (login por código, app do próprio usuário) e troca automática da categoria
+  para o jogo aberto.
+- Senha opcional no painel (sessões por cookie, freio contra tentativas repetidas).
+- Microfone: teste experimental e protegido (não mistura na live ainda).
+
 ## 1.1.0 — 2026-12-15
 
 Igual à 1.1.0-rc3, validada no console: gravação local no SSD interno durante a live na Twitch
