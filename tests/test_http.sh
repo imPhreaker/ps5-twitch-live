@@ -66,6 +66,15 @@ for k, t in (("target_kbps", int), ("adaptations", int), ("capture_restarts", in
 for k, t in (("autostart_game", bool), ("adaptive", bool), ("shortcut", bool),
              ("shortcut_mask", int), ("shortcut_ms", int)):
     check("settings." + k + " type", type(st["settings"][k]) is t)
+for k, t in (("showing_home", bool), ("recording", bool), ("record_file", str), ("record_bytes", int),
+             ("record_free_mb", int), ("record_error", str)):
+    check("status." + k + " type", type(st[k]) is t)
+for k, t in (("home_when_idle", bool), ("record", bool), ("record_dir", str),
+             ("record_split_mb", int), ("record_min_free_mb", int)):
+    check("settings." + k + " type", type(st["settings"][k]) is t)
+check("record defaults", st["settings"]["record"] is False and st["settings"]["record_split_mb"] == 3800
+      and st["settings"]["record_min_free_mb"] == 2048)
+check("record_error escaped", st["record_error"] == 'Sem espa\u00e7o "x"')
 check("pad off by default", st["pad_state_name"] == "off" and st["game_running"] is False)
 
 MASK = 0x800 | 0x200 | 0x10
@@ -81,6 +90,35 @@ check("pad active + escaped msg", st["pad_state_name"] == "active" and st["pad_m
 c, b, _ = req("/api/settings", "POST", b"shortcut_mask=abc", PTL)
 check("bad shortcut_mask -> 400", c == 400)
 
+RD = "/mnt/usb0/Lives PS5 \u00e7"
+body = urllib.parse.urlencode({"home_when_idle": 1, "record": 1, "record_dir": RD,
+                               "record_split_mb": 1234, "record_min_free_mb": 999}).encode()
+c, b, _ = req("/api/settings", "POST", body, PTL)
+st = status()
+check("record settings round-trip", c == 200 and json.loads(b.decode())["ok"] is True
+      and st["settings"]["record"] is True and st["settings"]["home_when_idle"] is True
+      and st["settings"]["record_dir"] == RD and st["settings"]["record_split_mb"] == 1234
+      and st["settings"]["record_min_free_mb"] == 999)
+check("recording status + file", st["recording"] is True and st["record_file"].startswith(RD + "/"))
+c, b, _ = req("/api/settings", "POST", urllib.parse.urlencode({"record": 0}).encode(), PTL)
+st = status()
+check("record_dir kept when omitted", st["settings"]["record"] is False and st["settings"]["record_dir"] == RD)
+c, b, _ = req("/api/settings", "POST", urllib.parse.urlencode({"record_dir": "/" + "a" * 191}).encode(), PTL)
+check("record_dir too long (192) -> 400", c == 400)
+c, b, _ = req("/api/settings", "POST", urllib.parse.urlencode({"record_dir": "/" + "a" * 190}).encode(), PTL)
+check("record_dir 191 bytes ok", c == 200)
+c, b, _ = req("/api/settings", "POST", b"record_split_mb=abc", PTL)
+check("bad record_split_mb -> 400", c == 400)
+c, b, h = req("/api/storage")
+sj = json.loads(b.decode())
+check("storage 200 json", c == 200 and h.get("Content-Type", "").startswith("application/json"))
+check("storage shape", len(sj["volumes"]) == 3 and all(
+    set(v) == {"path", "fs", "total_mb", "free_mb", "writable"} and type(v["total_mb"]) is int
+    and type(v["free_mb"]) is int and type(v["writable"]) is bool and type(v["path"]) is str
+    for v in sj["volumes"]))
+check("storage read-only + msdosfs", [v["writable"] for v in sj["volumes"]] == [True, True, False]
+      and sj["volumes"][1]["fs"] == "msdosfs")
+check("storage POST -> 404", req("/api/storage", "POST", b"", PTL)[0] == 404)
 
 key = "live_123+ab%41&c d=e/\u00e7 z9k2"
 body = ("url=rtmps%3A%2F%2Fexample.com%2Fapp&key=" + urllib.parse.quote_plus(key)).encode()

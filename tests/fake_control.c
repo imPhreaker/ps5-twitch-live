@@ -10,7 +10,8 @@
 #include <unistd.h>
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static ptl_settings_t g_set = {"rtmps://ingest.global-contribute.live-video.net/app", "720p30", 3000, 128, 0, 0, 0, 1, 0, 0, 1000};
+static ptl_settings_t g_set = {"rtmps://ingest.global-contribute.live-video.net/app", "720p30", 3000, 128, 0, 0, 0, 1, 0, 0, 1000,
+                                0, 0, "/mnt/usb0/ps5-twitch-live", 3800, 2048};
 static volatile int g_quit;
 static char g_key[512];
 static int g_state = PTL_IDLE;
@@ -40,6 +41,12 @@ void ctl_get_status(ptl_status_t *o) {
         snprintf(o->game_id, sizeof(o->game_id), "PPSA01234");
         snprintf(o->game_title, sizeof(o->game_title), "Astro \"Bot\" \xc3\xa7");
     }
+    o->showing_home = (g_state == PTL_LIVE && !g_set.full_screen && g_set.home_when_idle) ? 1 : 0;
+    o->recording = g_set.record ? 1 : 0;
+    snprintf(o->record_file, sizeof(o->record_file), "%.150s/live \"1\" \xc3\xa7.flv", g_set.record_dir);
+    o->record_bytes = 123456789ULL;
+    o->record_free_mb = 54321;
+    snprintf(o->record_error, sizeof(o->record_error), "Sem espa\xc3\xa7o \"x\"");
     o->adaptations = 2;
     o->capture_restarts = 1;
     o->pad_state = g_set.shortcut ? 1 : 0;
@@ -96,6 +103,24 @@ int ctl_stop(void) {
     g_state = PTL_IDLE;
     pthread_mutex_unlock(&g_mu);
     return 0;
+}
+
+int ctl_list_storage(ptl_volume_t *out, int max) {
+    static const struct { const char *p, *fs; uint64_t t, f; int w; } v[3] = {
+        {"/mnt/usb0", "exfatfs", 953344, 800000, 1},
+        {"/mnt/usb1", "msdosfs", 30000, 12000, 1},
+        {"/mnt/disc", "cd9660", 8000, 0, 0},
+    };
+    int n = max < 3 ? max : 3;
+    for (int i = 0; i < n; i++) {
+        memset(&out[i], 0, sizeof(out[i]));
+        snprintf(out[i].path, sizeof(out[i].path), "%s", v[i].p);
+        snprintf(out[i].fs, sizeof(out[i].fs), "%s", v[i].fs);
+        out[i].total_mb = v[i].t;
+        out[i].free_mb = v[i].f;
+        out[i].writable = v[i].w;
+    }
+    return n;
 }
 
 const char *ctl_log_path(void) {

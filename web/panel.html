@@ -79,6 +79,9 @@ a{color:#bf94ff}
     <span>ajustes de bitrate <b id="adapt">0</b></span>
   </div>
   <div class="small" id="game">Nenhum jogo aberto</div>
+  <div class="small hide" id="homenote">Sem jogo aberto: mostrando a tela do sistema</div>
+  <div class="small hide" id="recline"></div>
+  <div class="small warnl hide" id="recerr"></div>
   <div class="err hide" id="lasterr"></div>
   <button class="main" id="bmain" disabled>Iniciar</button>
   <div class="msg" id="actmsg"></div>
@@ -119,8 +122,29 @@ a{color:#bf94ff}
 
     <label class="chk"><input type="checkbox" id="ad"><span>Reduzir o bitrate automaticamente se a rede n&atilde;o aguentar</span></label>
     <label class="chk"><input type="checkbox" id="fs"><span>Incluir menus do sistema</span></label>
+    <label class="chk" id="hwil"><input type="checkbox" id="hw"><span>Sem jogo aberto, mostrar a tela do sistema (em vez de tela preta)</span></label>
     <label class="chk"><input type="checkbox" id="as"><span>Iniciar ao carregar o payload</span></label>
     <label class="chk"><input type="checkbox" id="ag"><span>Iniciar quando um jogo abrir</span></label>
+  </div>
+</details>
+
+<details class="card" id="drec">
+  <summary>Grava&ccedil;&atilde;o (VOD)</summary>
+  <div class="inner">
+    <label class="chk" style="margin-top:0"><input type="checkbox" id="rc"><span>Gravar a live tamb&eacute;m no console/disco</span></label>
+    <label for="rdir">Pasta de grava&ccedil;&atilde;o</label>
+    <input type="text" id="rdir" maxlength="191" placeholder="/mnt/usb0/ps5-twitch-live" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button type="button" class="sec" id="bdisk" style="margin-top:8px">Escolher disco</button>
+    <div id="vols" class="small"></div>
+    <div class="small warnl hide" id="fathint">FAT32: arquivos divididos a cada 3,8 GB</div>
+    <details style="margin-top:10px">
+      <summary style="padding:8px 0;font-weight:400;color:var(--dim);font-size:.85rem">Avan&ccedil;ado</summary>
+      <label for="rsplit">Dividir arquivos a cada (MB)</label>
+      <input type="number" id="rsplit" min="500" max="3900" step="100" inputmode="numeric">
+      <label for="rfree">Parar se o espa&ccedil;o livre ficar abaixo de (MB)</label>
+      <input type="number" id="rfree" min="500" max="100000" step="100" inputmode="numeric">
+    </details>
+    <div class="small">Arquivos .flv &mdash; abrem no VLC; para MP4: ffmpeg -i arquivo.flv -c copy arquivo.mp4</div>
   </div>
 </details>
 
@@ -182,6 +206,15 @@ a{color:#bf94ff}
   function hms(s) {
     s = Math.floor(s);
     return pad(Math.floor(s / 3600)) + ':' + pad(Math.floor((s % 3600) / 60)) + ':' + pad(s % 60);
+  }
+  function gb(mb) { return (mb / 1024).toFixed(1).replace('.', ','); }
+  function size(b) {
+    return b >= 1073741824 ? (b / 1073741824).toFixed(2).replace('.', ',') + ' GB'
+                           : (b / 1048576).toFixed(0) + ' MB';
+  }
+  function updFs() {
+    $('hw').disabled = $('fs').checked;
+    $('hwil').style.opacity = $('fs').checked ? '.45' : '';
   }
   function mbps(k) { return (k / 1000).toFixed(1); }
   function setMsg(el, text, ok) {
@@ -275,6 +308,12 @@ a{color:#bf94ff}
     $('ak').value = String(s.audio_kbps);
     $('ad').checked = !!s.adaptive;
     $('fs').checked = !!s.full_screen;
+    $('hw').checked = !!s.home_when_idle;
+    $('rc').checked = !!s.record;
+    $('rdir').value = s.record_dir || '';
+    $('rsplit').value = s.record_split_mb || 3800;
+    $('rfree').value = s.record_min_free_mb || 2048;
+    updFs();
     $('as').checked = !!s.autostart;
     $('ag').checked = !!s.autostart_game;
     $('sc').checked = !!s.shortcut;
@@ -324,6 +363,16 @@ a{color:#bf94ff}
     $('recon').textContent = st.reconnects;
     $('restarts').textContent = st.capture_restarts;
     $('adapt').textContent = st.adaptations;
+    show($('homenote'), !!st.showing_home);
+    var rl = $('recline');
+    show(rl, !!st.recording);
+    if (st.recording) {
+      var fn = (st.record_file || '').split('/').pop();
+      rl.textContent = '● Gravando: ' + fn + ' — ' + size(st.record_bytes) + ' (livre: ' + gb(st.record_free_mb) + ' GB)';
+    }
+    var re = $('recerr');
+    show(re, !!st.record_error && !st.recording);
+    re.textContent = st.record_error || '';
     $('game').textContent = st.game_running ?
       'Jogando: ' + (st.game_title || st.game_id || 'jogo aberto') : 'Nenhum jogo aberto';
     var mb = $('bmain');
@@ -383,7 +432,31 @@ a{color:#bf94ff}
     mark();
   };
   $('sms').onchange = function () { mark(); updChips(); };
-  ['url', 'key', 'vk', 'ak', 'ad', 'fs', 'as', 'ag', 'sc'].forEach(function (id) { $(id).oninput = mark; });
+  ['url', 'key', 'vk', 'ak', 'ad', 'fs', 'hw', 'as', 'ag', 'sc', 'rc', 'rdir', 'rsplit', 'rfree'].forEach(function (id) { $(id).oninput = mark; });
+  $('fs').onchange = updFs;
+  $('bdisk').onclick = function () {
+    var box = $('vols');
+    box.textContent = 'Procurando...';
+    fetch('/api/storage', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (j) {
+      box.textContent = '';
+      if (!j.volumes || !j.volumes.length) { box.textContent = 'Nenhum disco encontrado.'; return; }
+      j.volumes.forEach(function (v) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sec';
+        b.style.cssText = 'display:block;width:100%;text-align:left;margin-top:6px;font-size:.85rem';
+        b.textContent = v.path + ' · ' + v.fs + ' · livre ' + gb(v.free_mb) + ' de ' + gb(v.total_mb) + ' GB' +
+          (v.writable ? '' : ' · somente leitura');
+        b.disabled = !v.writable;
+        b.onclick = function () {
+          $('rdir').value = v.path + '/ps5-twitch-live';
+          show($('fathint'), v.fs === 'msdosfs');
+          mark();
+        };
+        box.appendChild(b);
+      });
+    }).catch(function () { box.textContent = 'Sem conexão com o PS5.'; });
+  };
   $('sc').onchange = function () {
     if ($('sc').checked && maskNames(mask).length < 2) { mask = DEF_MASK; $('sms').value = '1000'; updChips(); }
     mark();
@@ -417,6 +490,11 @@ a{color:#bf94ff}
     p.set('audio_kbps', $('ak').value);
     p.set('adaptive', $('ad').checked ? '1' : '0');
     p.set('full_screen', $('fs').checked ? '1' : '0');
+    p.set('home_when_idle', $('hw').checked ? '1' : '0');
+    p.set('record', $('rc').checked ? '1' : '0');
+    p.set('record_dir', $('rdir').value.trim());
+    p.set('record_split_mb', $('rsplit').value);
+    p.set('record_min_free_mb', $('rfree').value);
     p.set('autostart', $('as').checked ? '1' : '0');
     p.set('autostart_game', $('ag').checked ? '1' : '0');
     p.set('shortcut', '0');

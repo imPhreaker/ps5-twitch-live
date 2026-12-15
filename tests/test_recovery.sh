@@ -11,9 +11,11 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=60 -t 10 -c:v lib
     -g 120 -keyint_min 120 -sc_threshold 0 -x264-params slices=1:aud=1 -b:v 3000k -f h264 "$T/in.h264"
 ffmpeg -loglevel error -f lavfi -i sine=frequency=440:sample_rate=48000 -t 10 -ac 2 -c:a aac -b:a 128k -f adts "$T/in.aac"
 gcc -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O1 -I"$ROOT/src" \
-    "$ROOT/tests/host_stream.c" "$ROOT/src/stream.c" "$ROOT/tests/fake_avcap.c" "$ROOT/src/rtmp.c" \
+    "$ROOT/tests/host_stream.c" "$ROOT/src/stream.c" "$ROOT/src/recorder.c" "$ROOT/tests/fake_avcap.c" "$ROOT/src/rtmp.c" \
     "$ROOT/src/flv.c" "$ROOT/src/amf.c" "$ROOT/src/h264.c" "$ROOT/tests/host_log.c" -lpthread -o "$T/hs"
 export PTL_FAKE_H264="$T/in.h264" PTL_FAKE_AAC="$T/in.aac" PTL_FAKE_VIDEO_FAIL_AT_S=8
+# also record, with a small split size to exercise file splitting across the reopen
+export PTL_RECORD_DIR="$T/vods" PTL_RECORD_SPLIT_MB=4
 "$T/hs" "$URL" recovery 24 "$T/dump.flv" > "$T/log" 2>&1 &
 P=$!
 sleep 12
@@ -24,7 +26,9 @@ fail=0
 grep -q "capture reopened" "$T/log" || { echo "FAIL no reopen"; fail=1; }
 grep -q "video resumes on a keyframe" "$T/log" || { echo "FAIL video did not resume"; fail=1; }
 [ "$(grep -c 'LIVE (connection' "$T/log")" = 1 ] || { echo "FAIL RTMP reconnected (should stay connected)"; fail=1; }
-for f in "$T/dump.flv" "$T/pulled.flv"; do
+NREC=$(ls "$T"/vods/*.flv 2>/dev/null | wc -l)
+echo "recorded files: $NREC"; [ "$NREC" -ge 2 ] || { echo "FAIL recording did not split"; fail=1; }
+for f in "$T/dump.flv" "$T/pulled.flv" "$T"/vods/*.flv; do
     # ffmpeg's null muxer warns about "non monotonically increasing dts" after the gap of a
     # capture reopen even though every frame timestamp increases; those lines are not
     # decode errors, so they are filtered and the frame timestamps are checked directly.

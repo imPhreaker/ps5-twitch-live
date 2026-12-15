@@ -104,7 +104,7 @@ static void jb_raw(jb_t *j, const char *s) {
 
 static void jb_fmt(jb_t *j, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void jb_fmt(jb_t *j, const char *fmt, ...) {
-    char tmp[128];
+    char tmp[320];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(tmp, sizeof(tmp), fmt, ap);
@@ -180,6 +180,12 @@ static void send_status(int fd) {
     jb_str(&j, st.pad_state == 1 ? "active" : (st.pad_state == 2 ? "unavailable" : "off"));
     jb_raw(&j, ",\"pad_msg\":");
     jb_str(&j, st.pad_msg);
+    jb_fmt(&j, ",\"showing_home\":%s,\"recording\":%s,\"record_file\":", st.showing_home ? "true" : "false",
+           st.recording ? "true" : "false");
+    jb_str(&j, st.record_file);
+    jb_fmt(&j, ",\"record_bytes\":%llu,\"record_free_mb\":%llu,\"record_error\":",
+           (unsigned long long)st.record_bytes, (unsigned long long)st.record_free_mb);
+    jb_str(&j, st.record_error);
     jb_raw(&j, ",\"settings\":{\"url\":");
     jb_str(&j, st.settings.url);
     jb_raw(&j, ",\"preset\":");
@@ -187,12 +193,40 @@ static void send_status(int fd) {
     jb_fmt(&j, ",\"video_kbps\":%u,\"audio_kbps\":%u,\"full_screen\":%s,\"autostart\":%s",
            (unsigned)st.settings.video_kbps, (unsigned)st.settings.audio_kbps,
            st.settings.full_screen ? "true" : "false", st.settings.autostart ? "true" : "false");
-    jb_fmt(&j, ",\"autostart_game\":%s,\"adaptive\":%s,\"shortcut\":%s,\"shortcut_mask\":%u,\"shortcut_ms\":%u},\"version\":",
+    jb_fmt(&j, ",\"autostart_game\":%s,\"adaptive\":%s,\"shortcut\":%s,\"shortcut_mask\":%u,\"shortcut_ms\":%u,\"home_when_idle\":%s,\"record\":%s,\"record_dir\":",
            st.settings.autostart_game ? "true" : "false", st.settings.adaptive ? "true" : "false",
            st.settings.shortcut ? "true" : "false", (unsigned)st.settings.shortcut_mask,
-           (unsigned)st.settings.shortcut_ms);
+           (unsigned)st.settings.shortcut_ms, st.settings.home_when_idle ? "true" : "false",
+           st.settings.record ? "true" : "false");
+    jb_str(&j, st.settings.record_dir);
+    jb_fmt(&j, ",\"record_split_mb\":%u,\"record_min_free_mb\":%u},\"version\":",
+           (unsigned)st.settings.record_split_mb, (unsigned)st.settings.record_min_free_mb);
     jb_str(&j, st.version);
     jb_raw(&j, "}");
+    respond(fd, 200, "application/json; charset=utf-8", buf, j.len);
+}
+
+static void send_storage(int fd) {
+    ptl_volume_t vols[32];
+    memset(vols, 0, sizeof(vols));
+    int n = ctl_list_storage(vols, 32);
+    if (n < 0) n = 0;
+    if (n > 32) n = 32;
+    char buf[8192];
+    jb_t j = {buf, sizeof(buf), 0};
+    buf[0] = 0;
+    jb_raw(&j, "{\"volumes\":[");
+    for (int i = 0; i < n; i++) {
+        if (i) jb_raw(&j, ",");
+        jb_raw(&j, "{\"path\":");
+        jb_str(&j, vols[i].path);
+        jb_raw(&j, ",\"fs\":");
+        jb_str(&j, vols[i].fs);
+        jb_fmt(&j, ",\"total_mb\":%llu,\"free_mb\":%llu,\"writable\":%s}",
+               (unsigned long long)vols[i].total_mb, (unsigned long long)vols[i].free_mb,
+               vols[i].writable ? "true" : "false");
+    }
+    jb_raw(&j, "]}");
     respond(fd, 200, "application/json; charset=utf-8", buf, j.len);
 }
 
@@ -334,6 +368,20 @@ static void route_settings(int fd, const char *body, size_t blen) {
     if (r < 0 || (r == 1 && parse_uint(tmp, &s.shortcut_mask) < 0)) bad = 1;
     r = form_get(body, blen, "shortcut_ms", tmp, sizeof(tmp));
     if (r < 0 || (r == 1 && parse_uint(tmp, &s.shortcut_ms) < 0)) bad = 1;
+    r = form_get(body, blen, "home_when_idle", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.home_when_idle = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    r = form_get(body, blen, "record", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.record = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    char ndir[sizeof(s.record_dir)];
+    r = form_get(body, blen, "record_dir", ndir, sizeof(ndir));
+    if (r < 0) bad = 1;
+    if (r == 1) memcpy(s.record_dir, ndir, sizeof(s.record_dir));
+    r = form_get(body, blen, "record_split_mb", tmp, sizeof(tmp));
+    if (r < 0 || (r == 1 && parse_uint(tmp, &s.record_split_mb) < 0)) bad = 1;
+    r = form_get(body, blen, "record_min_free_mb", tmp, sizeof(tmp));
+    if (r < 0 || (r == 1 && parse_uint(tmp, &s.record_min_free_mb) < 0)) bad = 1;
     r = form_get(body, blen, "key", key, sizeof(key));
     if (r < 0) bad = 1;
 
@@ -466,6 +514,8 @@ static void handle(int fd) {
             respond(fd, 200, "text/html; charset=utf-8", WEB_PANEL_HTML, sizeof(WEB_PANEL_HTML) - 1);
         } else if (strcmp(path, "/api/status") == 0) {
             send_status(fd);
+        } else if (strcmp(path, "/api/storage") == 0) {
+            send_storage(fd);
         } else if (strcmp(path, "/api/log") == 0) {
             route_log(fd, 0);
         } else if (strcmp(path, "/api/log/prev") == 0) {

@@ -13,7 +13,7 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=60 -t 10 -c:v lib
     -g 120 -keyint_min 120 -sc_threshold 0 -x264-params slices=1:aud=1 -b:v 3000k -f h264 "$T/in.h264"
 ffmpeg -loglevel error -f lavfi -i sine=frequency=440:sample_rate=48000 -t 10 -ac 2 -c:a aac -b:a 128k -f adts "$T/in.aac"
 gcc -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O1 -I"$ROOT/src" \
-    "$ROOT/tests/host_stream.c" "$ROOT/src/stream.c" "$ROOT/tests/fake_avcap.c" "$ROOT/src/rtmp.c" \
+    "$ROOT/tests/host_stream.c" "$ROOT/src/stream.c" "$ROOT/src/recorder.c" "$ROOT/tests/fake_avcap.c" "$ROOT/src/rtmp.c" \
     "$ROOT/src/flv.c" "$ROOT/src/amf.c" "$ROOT/src/h264.c" "$ROOT/tests/host_log.c" -lpthread -o "$T/hs"
 tc qdisc add dev eth0 root tbf rate 2mbit burst 32kbit latency 400ms
 PTL_ADAPTIVE=1 PTL_FAKE_H264="$T/in.h264" PTL_FAKE_AAC="$T/in.aac" "$T/hs" "$URL" adaptive 60 > "$T/log" 2>&1 || true
