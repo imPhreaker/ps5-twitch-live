@@ -475,25 +475,33 @@ static void drain_close(int fd) {
     close(fd);
 }
 
-int http_serve(int port, volatile int *stop) {
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
-    if (ls < 0) {
-        plog("[http] socket: %s", strerror(errno));
-        return -1;
-    }
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons((uint16_t)port);
-    if (bind(ls, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(ls, 8) < 0) {
-        plog("[http] bind/listen port %d: %s", port, strerror(errno));
+int http_listen(int first_port, int last_port, int *bound_port) {
+    for (int port = first_port; port <= last_port; port++) {
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        if (ls < 0) {
+            plog("[http] socket: %s", strerror(errno));
+            return -1;
+        }
+        int one = 1;
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_port = htons((uint16_t)port);
+        if (bind(ls, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(ls, 8) == 0) {
+            plog("[http] listening on port %d", port);
+            if (bound_port) *bound_port = port;
+            return ls;
+        }
+        plog("[http] port %d unavailable: %s", port, strerror(errno));
         close(ls);
-        return -1;
     }
-    plog("[http] listening on port %d", port);
+    return -1;
+}
+
+int http_loop(int ls, volatile int *stop) {
+    int one = 1;
     while (!*stop) {
         struct pollfd pf = {ls, POLLIN, 0};
         int pr = poll(&pf, 1, 500);
@@ -509,9 +517,16 @@ int http_serve(int port, volatile int *stop) {
         handle(fd);
         drain_close(fd);
     }
+    (void)one;
     close(ls);
     plog("[http] stopped");
     return 0;
+}
+
+int http_serve(int port, volatile int *stop) {
+    int ls = http_listen(port, port, NULL);
+    if (ls < 0) return -1;
+    return http_loop(ls, stop);
 }
 
 void http_lan_ip(char *out, size_t cap) {

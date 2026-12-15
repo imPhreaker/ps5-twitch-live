@@ -4,7 +4,7 @@ Payload for homebrew-enabled PS5 consoles that streams the screen straight to
 Twitch (or any RTMP/RTMPS server), with no PSN, PC or capture card.
 
 **Status: phase 3 — Twitch over RTMPS with a web panel.** The payload stays resident;
-open `http://<ps5-ip>:8099` on a phone or PC to set the stream key, pick the quality and
+open `http://<ps5-ip>:8100` on a phone or PC to set the stream key, pick the quality and
 start/stop. Video is the console's hardware H.264, audio its hardware AAC.
 
 ## Credits
@@ -17,7 +17,9 @@ project. See `LICENSE`.
 ## Using it
 
 1. Send `out/ps5-twitch-live.elf` to the loader (`elfldr`, port 9021). A notification shows
-   the panel address: `http://<ps5-ip>:8099`.
+   the panel address: `http://<ps5-ip>:8100` (ps5-discord-ng uses 8099; if 8100 is busy the
+   payload takes the next free port up to 8109 and the notification shows which). The process
+   appears as `twitchjb.elf` in process lists.
 2. In the panel: server "Twitch — automático" (`rtmps://ingest.global-contribute.live-video.net/app`)
    or a custom `rtmp://`/`rtmps://` URL, the stream key (from the Twitch dashboard), quality
    (720p30 3000 kbps, 720p60 4500, 1080p30 4500, 1080p60 6000 — Twitch's recommendations),

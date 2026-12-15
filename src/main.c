@@ -1,6 +1,6 @@
 /* ps5-twitch-live entry point.
  *
- * Resident payload: web panel on :8099 (settings, stream key, start/stop, status),
+ * Resident payload: web panel on :8100 (settings, stream key, start/stop, status),
  * streaming to Twitch over RTMPS (or any RTMP/RTMPS server). Stops when the file
  * /data/ps5-twitch-live/stop appears or a newer copy of the payload is launched.
  * With /data/ps5-twitch-live/capture.ini present it runs the phase 1 capture test instead.
@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/thr.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -29,7 +30,9 @@
 #define LOG_PATH   DATA_DIR "/ps5-twitch-live.log"
 #define INI_PATH   DATA_DIR "/stream.ini"   /* phase 2 file, imported once */
 #define CAPTURE_INI DATA_DIR "/capture.ini"
-#define HTTP_PORT  8099
+#define HTTP_PORT_FIRST 8100     /* ps5-discord-ng owns 8099 */
+#define HTTP_PORT_LAST  8109
+#define PROC_NAME  "twitchjb.elf"
 #define PID_PATH   DATA_DIR "/pid"
 #define STOP_PATH  DATA_DIR "/stop"
 
@@ -92,18 +95,18 @@ static void *stop_watcher(void *arg) {
     return NULL;
 }
 
+static int g_http_fd = -1;
+
 static void *http_thread(void *arg) {
     (void)arg;
-    int rc = http_serve(HTTP_PORT, &g_stop);
-    if (rc != 0) {
-        plog("[main] web panel could not start on :%d (%d)\n", HTTP_PORT, rc);
-        notify("ps5-twitch-live: porta %d ocupada, painel indisponivel", HTTP_PORT);
-    }
+    http_loop(g_http_fd, &g_stop);
     return NULL;
 }
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    /* Same call elfldr makes to name payload processes (otherwise "payload.elf"). */
+    thr_set_name(-1, PROC_NAME);
     mkdir(DATA_DIR, 0755);
     log_open(LOG_PATH);
     plog("[main] ps5-twitch-live %s pid %d\n", PTL_VERSION_FULL, (int)getpid());
@@ -131,13 +134,20 @@ int main(void) {
     ctl_init(DATA_DIR, LOG_PATH, INI_PATH);
 
     pthread_t ht, w;
-    if (pthread_create(&ht, NULL, http_thread, NULL) != 0) plog("[main] http thread failed\n");
+    int port = 0, http_ok = 0;
+    g_http_fd = http_listen(HTTP_PORT_FIRST, HTTP_PORT_LAST, &port);
+    if (g_http_fd >= 0 && pthread_create(&ht, NULL, http_thread, NULL) == 0) http_ok = 1;
     if (pthread_create(&w, NULL, stop_watcher, NULL) == 0) pthread_detach(w);
 
     char ip[64];
     http_lan_ip(ip, sizeof(ip));
-    plog("[main] panel: http://%s:%d/\n", ip, HTTP_PORT);
-    notify("ps5-twitch-live: painel em http://%s:%d", ip, HTTP_PORT);
+    if (http_ok) {
+        plog("[main] panel: http://%s:%d/\n", ip, port);
+        notify("ps5-twitch-live: painel em http://%s:%d", ip, port);
+    } else {
+        plog("[main] web panel unavailable: ports %d-%d busy\n", HTTP_PORT_FIRST, HTTP_PORT_LAST);
+        notify("ps5-twitch-live: portas %d-%d ocupadas, painel indisponivel", HTTP_PORT_FIRST, HTTP_PORT_LAST);
+    }
 
     if (ctl_autostart_enabled()) {
         plog("[main] autostart\n");
@@ -148,7 +158,7 @@ int main(void) {
 
     plog("[main] shutting down\n");
     ctl_stop();
-    pthread_join(ht, NULL);
+    if (http_ok) pthread_join(ht, NULL);
 
     FILE *f = fopen(PID_PATH, "rb");
     if (f) {
