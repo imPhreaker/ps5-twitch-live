@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0 — 2026-12-15
+
+Primeira versão estável: igual à 1.0.0-rc2, validada no console (FW 13.60) em lives reais na
+Twitch a 1080p60 por RTMPS, com trocas de jogo recuperadas sozinhas e detecção do jogo.
+
 ## 1.0.0-rc2 — 2026-12-15
 
 - **Removido o atalho no controle.** Abrir o controle pela biblioteca do sistema (`scePadInit`)
