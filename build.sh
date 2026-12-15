@@ -28,6 +28,7 @@ case "${1:-payload}" in
         net bash tests/test_stream.sh
         wait
         net bash tests/test_recovery.sh
+        MSYS_NO_PATHCONV=1 docker run --rm --cap-add NET_ADMIN --network ptl-net -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_adaptive.sh
         # RTMPS: test CA + server certificate for "mediamtx-tls", MediaMTX with RTMPS on 1936
         docker volume create ptl-certs >/dev/null
         MSYS_NO_PATHCONV=1 docker run --rm -v ptl-certs:/certs "$IMAGE" bash -c '

@@ -10,6 +10,7 @@
 #include "control.h"
 #include "http.h"
 #include "log.h"
+#include "pad.h"
 #include "rtmp.h"
 #include "tls.h"
 #include "version.h"
@@ -182,15 +183,23 @@ int main(void) {
         notify("ps5-twitch-live: portas %d-%d ocupadas, painel indisponivel", HTTP_PORT_FIRST, HTTP_PORT_LAST);
     }
 
+    pad_start(ctl_toggle);
+    ctl_apply_pad_settings();
+
     if (ctl_autostart_enabled()) {
         plog("[main] autostart\n");
         if (ctl_start(err, sizeof(err)) != 0) plog("[main] autostart failed: %s\n", err);
     }
 
-    while (!g_stop) usleep(250000);
+    for (int tick = 0; !g_stop; tick++) {
+        usleep(250000);
+        if (ctl_quit_requested()) g_stop = 1;
+        if (tick % 8 == 0) ctl_tick();
+    }
 
     plog("[main] shutting down\n");
     ctl_stop();
+    pad_stop();
     if (http_ok) pthread_join(ht, NULL);
 
     FILE *f = fopen(PID_PATH, "rb");

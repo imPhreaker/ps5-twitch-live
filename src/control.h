@@ -14,7 +14,32 @@ typedef struct ptl_settings {
     uint32_t audio_kbps;    /* 64..160 */
     uint32_t full_screen;   /* 0/1: include system UI / Home */
     uint32_t autostart;     /* 0/1: start streaming when the payload loads */
+    uint32_t autostart_game;/* 0/1: start streaming when a game starts (if idle) */
+    uint32_t adaptive;      /* 0/1: lower the bitrate on its own when the network can't keep up */
+    uint32_t shortcut;      /* 0/1: controller shortcut toggles the stream */
+    uint32_t shortcut_mask; /* PTL_BTN_* bits that must be held together (>= 2 buttons) */
+    uint32_t shortcut_ms;   /* hold time: 300..3000 ms */
 } ptl_settings_t;
+
+/* Controller buttons for shortcut_mask (DualSense bit layout as read by libScePad;
+ * ASSUMPTION taken from the PS4 SDK layout, confirmed on the console via the log). */
+#define PTL_BTN_L3       0x00000002u
+#define PTL_BTN_R3       0x00000004u
+#define PTL_BTN_OPTIONS  0x00000008u
+#define PTL_BTN_UP       0x00000010u
+#define PTL_BTN_RIGHT    0x00000020u
+#define PTL_BTN_DOWN     0x00000040u
+#define PTL_BTN_LEFT     0x00000080u
+#define PTL_BTN_L2       0x00000100u
+#define PTL_BTN_R2       0x00000200u
+#define PTL_BTN_L1       0x00000400u
+#define PTL_BTN_R1       0x00000800u
+#define PTL_BTN_TRIANGLE 0x00001000u
+#define PTL_BTN_CIRCLE   0x00002000u
+#define PTL_BTN_CROSS    0x00004000u
+#define PTL_BTN_SQUARE   0x00008000u
+#define PTL_BTN_TOUCHPAD 0x00100000u
+#define PTL_BTN_ALL      0x0010fffeu
 
 enum {
     PTL_IDLE = 0,           /* not streaming */
@@ -39,6 +64,14 @@ typedef struct ptl_status {
     int tls_verified;         /* certificate verified against the embedded roots */
     int key_set;              /* a stream key is stored */
     char key_hint[16];        /* e.g. "****a1b2" (last 4 chars) or "" */
+    uint32_t target_kbps;     /* encoder bitrate in use (lower than settings when adapted) */
+    uint32_t adaptations;     /* bitrate changes made by the adaptive mode */
+    uint32_t capture_restarts;/* captures reopened (game start/exit) */
+    int game_running;         /* a game process was found */
+    char game_id[16];         /* e.g. "PPSA01234" or "" */
+    char game_title[128];     /* e.g. "Astro Bot" (UTF-8) or "" */
+    int pad_state;            /* 0 shortcut off, 1 reading the controller, 2 unavailable */
+    char pad_msg[96];         /* Portuguese detail for pad_state 2 */
     ptl_settings_t settings;
     char version[48];
 } ptl_status_t;
@@ -56,6 +89,9 @@ int ctl_clear_key(void);
 int ctl_start(char *err, size_t err_cap);
 int ctl_stop(void);
 
+/* Ends the whole payload (stream, panel, process). The reply is sent before it exits. */
+int ctl_quit(void);
+
 /* Path of the log file served at /api/log. */
 const char *ctl_log_path(void);
 
@@ -65,5 +101,13 @@ const char *ctl_log_path(void);
 int ctl_init(const char *data_dir, const char *log_path, const char *legacy_ini);
 /* 1 when autostart is on and a key is stored. */
 int ctl_autostart_enabled(void);
+/* Set by ctl_quit(); main() watches it. */
+int ctl_quit_requested(void);
+/* Toggles the stream (controller shortcut). */
+void ctl_toggle(void);
+/* Game detection + autostart when a game opens; call every ~2 s. */
+void ctl_tick(void);
+/* Pushes the saved shortcut settings to the pad thread. */
+void ctl_apply_pad_settings(void);
 
 #endif

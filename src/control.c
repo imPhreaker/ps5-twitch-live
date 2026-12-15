@@ -1,7 +1,9 @@
 /* Settings, stream key and the streaming thread, driven by the web panel. */
 #include "control.h"
 
+#include "game.h"
 #include "log.h"
+#include "pad.h"
 #include "stream.h"
 #include "tls.h"
 #include "vault.h"
@@ -19,6 +21,10 @@ static char g_key[256];
 static char g_dir[200], g_settings_path[260], g_vault_path[260], g_log_path[260];
 
 static pthread_t g_thr;
+static volatile int g_quit;
+/* game detection (refreshed by ctl_tick) */
+static int g_game_running;
+static char g_game_id[16], g_game_title[128];
 static int g_running;              /* stream thread exists (until joined) */
 static volatile int g_stop_flag;
 static char g_err[160];            /* error from the last run (start failure) */
@@ -35,6 +41,9 @@ static void defaults(ptl_settings_t *s) {
     snprintf(s->preset, sizeof(s->preset), "720p60");
     s->video_kbps = 4500;
     s->audio_kbps = 128;
+    s->adaptive = 1;
+    s->shortcut_mask = PTL_BTN_R1 | PTL_BTN_R2 | PTL_BTN_UP;
+    s->shortcut_ms = 1000;
 }
 
 /* key = value lines; unknown keys ignored. Values have no spaces. */
@@ -53,6 +62,11 @@ static void parse_ini(const char *path, ptl_settings_t *s, char *key_out, size_t
         else if (!strcmp(k, "audio_kbps")) s->audio_kbps = (uint32_t)n;
         else if (!strcmp(k, "full_screen")) s->full_screen = n ? 1 : 0;
         else if (!strcmp(k, "autostart")) s->autostart = n ? 1 : 0;
+        else if (!strcmp(k, "autostart_game")) s->autostart_game = n ? 1 : 0;
+        else if (!strcmp(k, "adaptive")) s->adaptive = n ? 1 : 0;
+        else if (!strcmp(k, "shortcut")) s->shortcut = n ? 1 : 0;
+        else if (!strcmp(k, "shortcut_mask")) s->shortcut_mask = (uint32_t)strtoul(v, NULL, 0);
+        else if (!strcmp(k, "shortcut_ms")) s->shortcut_ms = (uint32_t)n;
         else if (!strcmp(k, "key") && key_out) snprintf(key_out, key_cap, "%s", v);
     }
     fclose(f);
@@ -64,8 +78,10 @@ static int write_settings(const ptl_settings_t *s) {
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
     fprintf(f, "# ps5-twitch-live settings (the stream key is in vault.bin)\n"
-               "url = %s\npreset = %s\nvideo_kbps = %u\naudio_kbps = %u\nfull_screen = %u\nautostart = %u\n",
-            s->url, s->preset, s->video_kbps, s->audio_kbps, s->full_screen, s->autostart);
+               "url = %s\npreset = %s\nvideo_kbps = %u\naudio_kbps = %u\nfull_screen = %u\nautostart = %u\n"
+               "autostart_game = %u\nadaptive = %u\nshortcut = %u\nshortcut_mask = %#x\nshortcut_ms = %u\n",
+            s->url, s->preset, s->video_kbps, s->audio_kbps, s->full_screen, s->autostart,
+            s->autostart_game, s->adaptive, s->shortcut, s->shortcut_mask, s->shortcut_ms);
     int ok = fclose(f) == 0;
     if (!ok || rename(tmp, g_settings_path) != 0) { unlink(tmp); return -1; }
     return 0;
@@ -77,6 +93,13 @@ static int validate(const ptl_settings_t *s, char *err, size_t cap) {
     if (!preset_ok(s->preset)) { snprintf(err, cap, "qualidade invalida"); return -1; }
     if (s->video_kbps < 500 || s->video_kbps > 8000) { snprintf(err, cap, "bitrate de video deve ficar entre 500 e 8000 kbps"); return -1; }
     if (s->audio_kbps < 64 || s->audio_kbps > 160) { snprintf(err, cap, "bitrate de audio deve ficar entre 64 e 160 kbps"); return -1; }
+    if (s->shortcut) {
+        uint32_t m = s->shortcut_mask & PTL_BTN_ALL;
+        int bits = 0;
+        for (uint32_t b = m; b; b &= b - 1) bits++;
+        if (m != s->shortcut_mask || bits < 2) { snprintf(err, cap, "o atalho precisa de pelo menos 2 botoes"); return -1; }
+        if (s->shortcut_ms < 300 || s->shortcut_ms > 3000) { snprintf(err, cap, "tempo do atalho entre 0,3 e 3 s"); return -1; }
+    }
     return 0;
 }
 
@@ -173,6 +196,7 @@ int ctl_start(char *err, size_t cap) {
     cfg->video_kbps = g_set.video_kbps;
     cfg->audio_kbps = g_set.audio_kbps;
     cfg->full_screen = g_set.full_screen;
+    cfg->adaptive = g_set.adaptive;
     g_stop_flag = 0;
     g_err[0] = '\0';
     if (pthread_create(&g_thr, NULL, stream_thread, cfg) != 0) {
@@ -232,8 +256,11 @@ int ctl_save(const ptl_settings_t *s, const char *new_key, char *err, size_t cap
         return -1;
     }
     g_set = n;
-    plog("[main] settings saved: url=%s preset=%s video=%u audio=%u full_screen=%u autostart=%u\n",
-         n.url, n.preset, n.video_kbps, n.audio_kbps, n.full_screen, n.autostart);
+    pad_configure((int)n.shortcut, n.shortcut_mask, n.shortcut_ms);
+    plog("[main] settings saved: url=%s preset=%s video=%u audio=%u full_screen=%u autostart=%u "
+         "autostart_game=%u adaptive=%u shortcut=%u mask=%#x hold=%u\n",
+         n.url, n.preset, n.video_kbps, n.audio_kbps, n.full_screen, n.autostart,
+         n.autostart_game, n.adaptive, n.shortcut, n.shortcut_mask, n.shortcut_ms);
     pthread_mutex_unlock(&g_m);
     return 0;
 }
@@ -283,7 +310,68 @@ void ctl_get_status(ptl_status_t *o) {
         size_t kl = strlen(g_key);
         snprintf(o->key_hint, sizeof(o->key_hint), "****%s", kl > 4 ? g_key + kl - 4 : "");
     }
+    o->target_kbps = st.phase != STREAM_IDLE ? st.target_kbps : g_set.video_kbps;
+    o->adaptations = st.adaptations;
+    o->capture_restarts = st.capture_restarts;
+    o->game_running = g_game_running;
+    snprintf(o->game_id, sizeof(o->game_id), "%s", g_game_id);
+    snprintf(o->game_title, sizeof(o->game_title), "%s", g_game_title);
+    o->pad_state = pad_status(o->pad_msg, sizeof(o->pad_msg));
     o->settings = g_set;
     snprintf(o->version, sizeof(o->version), "%s", PTL_VERSION_FULL);
     pthread_mutex_unlock(&g_m);
+}
+
+int ctl_quit(void) {
+    plog("[main] quit requested from the panel\n");
+    g_quit = 1;
+    return 0;
+}
+
+int ctl_quit_requested(void) { return g_quit; }
+
+static int streaming_now(void) {
+    stream_stats_t st;
+    stream_get_stats(&st);
+    return st.phase != STREAM_IDLE;
+}
+
+/* Controller shortcut: toggle the stream (runs on the pad thread). */
+void ctl_toggle(void) {
+    if (streaming_now()) {
+        notify("ps5-twitch-live: encerrando a live...");
+        ctl_stop();
+    } else {
+        char err[160];
+        if (ctl_start(err, sizeof(err)) == 0) notify("ps5-twitch-live: iniciando a live...");
+        else notify("ps5-twitch-live: %s", err);
+    }
+}
+
+/* Called about every 2 s by main(): game detection and "start when a game opens". */
+void ctl_tick(void) {
+    char tid[16] = "", name[128] = "";
+    uint32_t app = 0;
+    int running = game_detect(tid, sizeof(tid), name, sizeof(name), &app);
+    pthread_mutex_lock(&g_m);
+    int was = g_game_running, changed = strcmp(tid, g_game_id) != 0;
+    g_game_running = running;
+    snprintf(g_game_id, sizeof(g_game_id), "%s", tid);
+    snprintf(g_game_title, sizeof(g_game_title), "%s", name);
+    int want = g_set.autostart_game && g_key[0];
+    pthread_mutex_unlock(&g_m);
+    if (changed) plog("[main] game: %s%s%s\n", running ? tid : "(none)", running ? " " : "", running ? name : "");
+    if (running && (!was || changed) && want && !streaming_now()) {
+        char err[160];
+        plog("[main] a game started: autostart\n");
+        if (ctl_start(err, sizeof(err)) == 0) notify("ps5-twitch-live: jogo aberto, iniciando a live");
+        else plog("[main] autostart on game failed: %s\n", err);
+    }
+}
+
+void ctl_apply_pad_settings(void) {
+    pthread_mutex_lock(&g_m);
+    ptl_settings_t s = g_set;
+    pthread_mutex_unlock(&g_m);
+    pad_configure((int)s.shortcut, s.shortcut_mask, s.shortcut_ms);
 }
