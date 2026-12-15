@@ -1,6 +1,8 @@
 /* Host stand-in for src/avcap.c, so src/stream.c can run on Linux.
  * Env: PTL_FAKE_H264 (Annex-B with AUDs), PTL_FAKE_AAC (ADTS), PTL_FAKE_FPS (default 60),
- *      PTL_FAKE_AUDIO_BUSY_S (OpenAudio returns BUSY for this many seconds, default 0).
+ *      PTL_FAKE_AUDIO_BUSY_S (OpenAudio returns BUSY for this many seconds, default 0),
+ *      PTL_FAKE_VIDEO_FAIL_AT_S (ReadVideo starts failing at this second, like a game
+ *      launch; the next avcap_open works again).
  * Video loops the file, paced in real time, PTS on a 240 kHz clock at info+0x08 like the
  * real Avcap2. Audio returns raw AAC (ADTS stripped) with PTS on the same clock. */
 #include "avcap.h"
@@ -22,6 +24,7 @@ struct avcap {
     int fps;
     uint64_t t0_us, pts0, apts;
     int audio_open;
+    uint64_t fail_at_us; /* 0 = never */
     uint64_t audio_ok_at;
     uint8_t sps[64], pps[64];
     size_t sps_len, pps_len;
@@ -40,6 +43,8 @@ static uint8_t *slurp(const char *path, size_t *len) {
     *len = (size_t)n;
     return b;
 }
+
+static uint64_t g_first_t0;
 
 int avcap_global_init(void) { return 0; }
 void avcap_log_support(void) {}
@@ -77,6 +82,15 @@ avcap_t *avcap_open(const avcap_cfg_t *cfg) {
     c->pts0 = 2389000000ULL; /* arbitrary large start, like the console */
     double busy = getenv("PTL_FAKE_AUDIO_BUSY_S") ? atof(getenv("PTL_FAKE_AUDIO_BUSY_S")) : 0;
     c->audio_ok_at = c->t0_us + (uint64_t)(busy * 1e6);
+    static int opens;
+    const char *fa = getenv("PTL_FAKE_VIDEO_FAIL_AT_S");
+    if (fa && opens == 0) c->fail_at_us = c->t0_us + (uint64_t)(atof(fa) * 1e6);
+    if (opens > 0) { /* reopened capture: continue on the same 240 kHz clock */
+        c->pts0 += (c->t0_us - g_first_t0) * 240ULL / 1000ULL;
+    } else {
+        g_first_t0 = c->t0_us;
+    }
+    opens++;
     plog("[avcap] fake: %d AUs @%d fps, %d AAC frames, audio busy %.1f s\n", c->nau, c->fps, c->naf, busy);
     return c;
 }
@@ -86,6 +100,11 @@ void avcap_close(avcap_t *c) {
     plog("[avcap] fake closed (%llu keyframe requests)\n", c->kf_req);
     free(c->v); free(c->a); free(c->au_off); free(c->au_len); free(c->af_off); free(c->af_len);
     free(c);
+}
+
+void avcap_abandon(avcap_t *c) {
+    plog("[avcap] fake abandoned\n");
+    c->audio_open = 0;
 }
 
 void avcap_request_keyframe(avcap_t *c) { c->kf_req++; }
@@ -101,6 +120,10 @@ static void sleep_until(uint64_t t_us) {
 }
 
 int avcap_read_video(avcap_t *c, const uint8_t **data, uint8_t info[AVCAP_VINFO_SIZE]) {
+    if (c->fail_at_us && mono_us() >= c->fail_at_us) {
+        usleep(16000);
+        return (int)0x80020003; /* any non-privacy error */
+    }
     uint64_t frame = (uint64_t)c->vi;
     sleep_until(c->t0_us + frame * 1000000ULL / (uint64_t)c->fps);
     int i = c->vi % c->nau;

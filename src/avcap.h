@@ -36,6 +36,10 @@ void avcap_log_support(void);
 avcap_t *avcap_open(const avcap_cfg_t *cfg);
 void avcap_close(avcap_t *c);
 
+/* Like avcap_close, but keeps the object and its buffers allocated (leaks ~1.6 MB): for
+ * when another thread may still be blocked inside ReadVideo/ReadAudio on it. */
+void avcap_abandon(avcap_t *c);
+
 void avcap_request_keyframe(avcap_t *c);
 
 /* SPS / PPS from GetNonVclNalUnitStream2, as returned (Annex-B start code included). */

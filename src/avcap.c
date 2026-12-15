@@ -311,8 +311,7 @@ void avcap_audio_close(avcap_t *c) {
     c->a_started = 0;
 }
 
-void avcap_close(avcap_t *c) {
-    if (!c) return;
+static void release(avcap_t *c) {
     avcap_audio_close(c);
     if (c->v_started && c->vh) g_av.Stop(c->vh);
     if (c->vh) g_av.Close(c->vh);
@@ -322,10 +321,23 @@ void avcap_close(avcap_t *c) {
         int rc = g_av.ra_change_state(RA_FID_SCREEN_SHARE, "STOP", 0, (uint32_t)getpid());
         plog("[avcap] RA ChangeState(165, STOP) -> %#x\n", rc);
     }
+    c->vh = 0;
+    c->v_started = c->have_enc_mem = c->av_inited = c->ra_started = 0;
+}
+
+void avcap_close(avcap_t *c) {
+    if (!c) return;
+    release(c);
     free(c->vbuf);
     free(c->abuf);
     free(c);
     plog("[avcap] closed\n");
+}
+
+void avcap_abandon(avcap_t *c) {
+    if (!c) return;
+    release(c);
+    plog("[avcap] closed (object kept: a reader may still be blocked on it)\n");
 }
 
 void avcap_request_keyframe(avcap_t *c) {
