@@ -109,5 +109,7 @@ void ctl_toggle(void);
 void ctl_tick(void);
 /* Pushes the saved shortcut settings to the pad thread. */
 void ctl_apply_pad_settings(void);
+/* Turns the shortcut off and saves it, with a reason shown in the panel. */
+void ctl_disable_shortcut(const char *reason);
 
 #endif

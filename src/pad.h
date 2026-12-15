@@ -11,8 +11,17 @@
 /* Called (from the pad thread) when the shortcut fires. */
 typedef void (*pad_shortcut_fn)(void);
 
-/* Starts the pad thread once. Safe to call when disabled. */
-void pad_start(pad_shortcut_fn fn);
+/* Starts the pad thread once. Safe to call when disabled.
+ * guard_path: file created before touching the system controller libraries and removed
+ * once a controller is open; if it still exists at the next start, opening the controller
+ * hung the previous run (see pad_guard_tripped). */
+void pad_start(pad_shortcut_fn fn, const char *guard_path);
+
+/* Returns 1 (and removes the file) when guard_path survived the previous run. */
+int pad_guard_tripped(const char *guard_path);
+
+/* Keeps the shortcut off with a reason shown in the panel. */
+void pad_block(const char *reason);
 
 /* Applies settings (enabled, PTL_BTN_* mask, hold time in ms). Thread-safe. */
 void pad_configure(int enabled, uint32_t mask, uint32_t hold_ms);

@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <stdio.h>
@@ -39,6 +40,7 @@
 #define PROC_NAME  "twitchjb.elf"
 #define PID_PATH   DATA_DIR "/pid"
 #define STOP_PATH  DATA_DIR "/stop"
+#define PAD_GUARD  DATA_DIR "/pad_opening"
 
 static volatile int g_stop;
 
@@ -91,16 +93,6 @@ static int take_over_instance(void) {
             }
         }
     }
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    g_instance_marker[0] = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ 0x50544c49u;
-    g_instance_marker[1] = ((uint64_t)getpid() << 40) ^ (uint64_t)time(NULL) ^ (uintptr_t)&ts;
-    f = fopen(PID_PATH, "wb");
-    if (f) {
-        fprintf(f, "%d %lx %llx %llx\n", (int)getpid(), (unsigned long)(uintptr_t)g_instance_marker,
-                (unsigned long long)g_instance_marker[0], (unsigned long long)g_instance_marker[1]);
-        fclose(f);
-    }
     return 0;
 }
 
@@ -108,6 +100,43 @@ static int take_over_instance(void) {
  * Best effort: writes the signal, fault address and instruction pointer to the log so a
  * crash can be located (rip - &main gives the offset inside our code). Not async-signal-
  * safe in theory (plog takes a mutex), acceptable for a last message before exiting. */
+static void write_pid_file(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_instance_marker[0] = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ 0x50544c49u;
+    g_instance_marker[1] = ((uint64_t)getpid() << 40) ^ (uint64_t)time(NULL) ^ (uintptr_t)&ts;
+    FILE *f = fopen(PID_PATH, "wb");
+    if (f) {
+        fprintf(f, "%d %lx %llx %llx\n", (int)getpid(), (unsigned long)(uintptr_t)g_instance_marker,
+                (unsigned long long)g_instance_marker[0], (unsigned long long)g_instance_marker[1]);
+        fclose(f);
+    }
+}
+
+/* The previous copy may be stuck inside a system call; reading its memory or killing it
+ * can then block the caller too. Run the check on a helper thread with a deadline. */
+static atomic_int g_takeover_rc = 99;
+
+static void *takeover_thread(void *arg) {
+    (void)arg;
+    atomic_store(&g_takeover_rc, take_over_instance());
+    return NULL;
+}
+
+static int take_over_with_deadline(int ms) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, takeover_thread, NULL) != 0) return take_over_instance();
+    pthread_detach(t);
+    for (int waited = 0; waited < ms; waited += 100) {
+        int rc = atomic_load(&g_takeover_rc);
+        if (rc != 99) return rc;
+        usleep(100000);
+    }
+    plog("[main] checking the previous copy did not finish in %d ms (it is probably stuck in the system): "
+         "continuing without it — reboot the console to clear it\n", ms);
+    return 1;
+}
+
 int main(void);
 
 static void crash_handler(int sig, siginfo_t *si, void *uc_) {
@@ -177,11 +206,10 @@ int main(void) {
         return rc;
     }
 
-    if (take_over_instance() != 0) {
-        notify("ps5-twitch-live: a copia anterior nao parou. Reinicie o console.");
-        log_close();
-        return 1;
-    }
+    int to = take_over_with_deadline(20000);
+    if (to != 0) /* a stuck copy cannot be removed without a reboot; run anyway (next free port) */
+        notify("ps5-twitch-live: uma copia anterior travada continua rodando; reinicie o console quando puder");
+    write_pid_file();
     unlink(STOP_PATH);
 
     char err[160] = "";
@@ -208,7 +236,12 @@ int main(void) {
         notify("ps5-twitch-live: portas %d-%d ocupadas, painel indisponivel", HTTP_PORT_FIRST, HTTP_PORT_LAST);
     }
 
-    pad_start(ctl_toggle);
+    if (pad_guard_tripped(PAD_GUARD)) {
+        plog("[main] the previous run hung while opening the controller (pad_opening left behind)\n");
+        ctl_disable_shortcut("o sistema travou ao abrir o controle; atalho desativado");
+        notify("ps5-twitch-live: atalho desativado (o controle travou o payload)");
+    }
+    pad_start(ctl_toggle, PAD_GUARD);
     ctl_apply_pad_settings();
 
     if (ctl_autostart_enabled()) {

@@ -375,3 +375,13 @@ void ctl_apply_pad_settings(void) {
     pthread_mutex_unlock(&g_m);
     pad_configure((int)s.shortcut, s.shortcut_mask, s.shortcut_ms);
 }
+
+/* The previous run hung while opening the controller: turn the shortcut off for good. */
+void ctl_disable_shortcut(const char *reason) {
+    pthread_mutex_lock(&g_m);
+    g_set.shortcut = 0;
+    write_settings(&g_set);
+    pthread_mutex_unlock(&g_m);
+    pad_block(reason);
+    plog("[main] controller shortcut disabled: %s\n", reason);
+}

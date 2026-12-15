@@ -25,10 +25,17 @@ uint64_t mono_us(void) {
 void log_open(const char *path) {
     pthread_mutex_lock(&g_mtx);
     if (g_fp) fclose(g_fp);
-    /* keep the previous run (it may hold the reason of a crash or a drop) */
-    char prev[270];
-    snprintf(prev, sizeof(prev), "%s.prev", path);
-    rename(path, prev);
+    /* keep the last runs (they may hold the reason of a crash, a hang or a drop):
+     * .prev is the previous run, .prev2 .. .prev5 older ones */
+    char from[280], to[280];
+    for (int i = 5; i >= 2; i--) {
+        if (i == 2) snprintf(from, sizeof(from), "%s.prev", path);
+        else snprintf(from, sizeof(from), "%s.prev%d", path, i - 1);
+        snprintf(to, sizeof(to), "%s.prev%d", path, i);
+        rename(from, to);
+    }
+    snprintf(to, sizeof(to), "%s.prev", path);
+    rename(path, to);
     g_fp = fopen(path, "wb");
     snprintf(g_path, sizeof(g_path), "%s", path);
     g_written = 0;

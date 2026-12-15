@@ -30,6 +30,32 @@ static pad_shortcut_fn g_fn;
 static atomic_int g_quit;
 static pthread_t g_thr;
 static int g_started;
+static char g_guard[256];
+static int g_blocked;
+static char g_block_msg[96];
+
+static void guard_set(int on) {
+    if (!g_guard[0]) return;
+    if (on) {
+        FILE *f = fopen(g_guard, "wb");
+        if (f) { fputs("opening the controller\n", f); fclose(f); }
+    } else {
+        unlink(g_guard);
+    }
+}
+
+int pad_guard_tripped(const char *guard_path) {
+    if (!guard_path || access(guard_path, F_OK) != 0) return 0;
+    unlink(guard_path);
+    return 1;
+}
+
+void pad_block(const char *reason) {
+    pthread_mutex_lock(&g_m);
+    g_blocked = 1;
+    snprintf(g_block_msg, sizeof(g_block_msg), "%s", reason);
+    pthread_mutex_unlock(&g_m);
+}
 
 static void set_state(int st, const char *msg) {
     pthread_mutex_lock(&g_m);
@@ -41,7 +67,9 @@ static void set_state(int st, const char *msg) {
 static int resolve_all(char *why, size_t cap) {
     int res = 0;
     pid_t me = getpid();
+    plog("[pad] loading libSceUserService.sprx...\n");
     int hu = sceKernelLoadStartModule("/system/common/lib/libSceUserService.sprx", 0, NULL, 0, NULL, &res);
+    plog("[pad] libSceUserService -> %#x; loading libScePad.sprx...\n", hu);
     int hp = sceKernelLoadStartModule("/system/common/lib/libScePad.sprx", 0, NULL, 0, NULL, &res);
     plog("[pad] modules: UserService=%#x Pad=%#x\n", hu, hp);
     if (hu < 0 || hp < 0) { snprintf(why, cap, "modulos do sistema nao carregaram"); return -1; }
@@ -69,13 +97,19 @@ static int resolve_all(char *why, size_t cap) {
 static int open_pad(int32_t *out_uid, char *why, size_t cap) {
     int32_t uid = -1;
     int rc = -1;
+    plog("[pad] calling sceUserServiceGetForegroundUser...\n");
     if (us_get_foreground) rc = us_get_foreground(&uid);
-    if ((rc != 0 || uid < 0) && us_get_initial) rc = us_get_initial(&uid);
+    if ((rc != 0 || uid < 0) && us_get_initial) {
+        plog("[pad] calling sceUserServiceGetInitialUser...\n");
+        rc = us_get_initial(&uid);
+    }
     plog("[pad] user id %d (rc %#x)\n", (int)uid, rc);
     if (rc != 0 || uid < 0) { snprintf(why, cap, "nenhum usuario logado (%#x)", rc); return -1; }
+    plog("[pad] calling scePadGetHandle...\n");
     int h = pad_get_handle ? pad_get_handle(uid, 0, 0) : -1;
     plog("[pad] scePadGetHandle -> %#x\n", h);
     if (h < 0 && pad_open) {
+        plog("[pad] calling scePadOpen...\n");
         h = pad_open(uid, 0, 0, NULL);
         plog("[pad] scePadOpen -> %#x\n", h);
     }
@@ -100,7 +134,7 @@ static const char *btn_names(uint32_t b, char *out, size_t cap) {
 static void *pad_thread(void *arg) {
     (void)arg;
     char why[96];
-    int ready = 0, handle = -1, logged_changes = 0, read_errors = 0;
+    int ready = 0, handle = -1, logged_changes = 0, read_errors = 0, first_read_logged = 0;
     int32_t uid = -1;
     uint32_t prev = 0, held_since_ms = 0, fired = 0;
     uint8_t data[0x200]; /* ScePadData is 0x68 bytes on PS4; extra room in case PS5 differs */
@@ -112,14 +146,26 @@ static void *pad_thread(void *arg) {
         pthread_mutex_unlock(&g_m);
         if (!en) { set_state(0, NULL); usleep(250000); continue; }
 
+        pthread_mutex_lock(&g_m);
+        int blocked = g_blocked;
+        pthread_mutex_unlock(&g_m);
+        if (blocked) { usleep(250000); continue; }
+
         if (!ready) {
-            if (resolve_all(why, sizeof(why)) != 0) { set_state(2, why); usleep(5000000); continue; }
-            if (us_init) plog("[pad] sceUserServiceInitialize -> %#x\n", us_init(NULL));
+            guard_set(1); /* removed below once a controller is open; survives a hang */
+            if (resolve_all(why, sizeof(why)) != 0) { guard_set(0); set_state(2, why); usleep(5000000); continue; }
+            if (us_init) {
+                plog("[pad] calling sceUserServiceInitialize...\n");
+                plog("[pad] sceUserServiceInitialize -> %#x\n", us_init(NULL));
+            }
+            plog("[pad] calling scePadInit...\n");
             plog("[pad] scePadInit -> %#x\n", pad_init());
             ready = 1;
         }
         if (handle < 0) {
+            guard_set(1);
             handle = open_pad(&uid, why, sizeof(why));
+            guard_set(0);
             if (handle < 0) { set_state(2, why); usleep(5000000); continue; }
             set_state(1, NULL);
             plog("[pad] reading controller of user %d (handle %#x)\n", (int)uid, handle);
@@ -127,6 +173,10 @@ static void *pad_thread(void *arg) {
         }
 
         memset(data, 0, sizeof(data));
+        if (logged_changes == 0 && read_errors == 0 && prev == 0 && held_since_ms == 0 && !first_read_logged) {
+            plog("[pad] first scePadReadState...\n");
+            first_read_logged = 1;
+        }
         int rc = pad_read_state(handle, data);
         if (rc != 0) {
             if (read_errors++ % 100 == 0) plog("[pad] scePadReadState -> %#x\n", rc);
@@ -168,9 +218,10 @@ static void *pad_thread(void *arg) {
     return NULL;
 }
 
-void pad_start(pad_shortcut_fn fn) {
+void pad_start(pad_shortcut_fn fn, const char *guard_path) {
     if (g_started) return;
     g_fn = fn;
+    snprintf(g_guard, sizeof(g_guard), "%s", guard_path ? guard_path : "");
     atomic_store(&g_quit, 0);
     if (pthread_create(&g_thr, NULL, pad_thread, NULL) == 0) g_started = 1;
 }
@@ -185,8 +236,8 @@ void pad_configure(int enabled, uint32_t mask, uint32_t hold_ms) {
 
 int pad_status(char *msg, size_t cap) {
     pthread_mutex_lock(&g_m);
-    int st = g_state;
-    if (msg && cap) snprintf(msg, cap, "%s", g_msg);
+    int st = g_blocked ? 2 : g_state;
+    if (msg && cap) snprintf(msg, cap, "%s", g_blocked ? g_block_msg : g_msg);
     pthread_mutex_unlock(&g_m);
     return st;
 }
