@@ -9,6 +9,9 @@ um painel web no celular ou no PC.
   (CBR, keyframe a cada 2 s, AAC-LC até 160 kbps).
 - Continua no ar ao abrir ou fechar jogos; reconecta sozinho se a rede cair.
 - **Bitrate adaptativo** para Wi-Fi: reduz quando a rede não aguenta, volta quando estabiliza.
+- Sem jogo aberto, mostra a tela do sistema em vez de tela preta.
+- **Gravação local** da live (VOD) no SSD interno, no M.2 de expansão, num HD externo ou pendrive.
+- Ao voltar do modo de repouso, a live é encerrada (não volta a transmitir sozinha).
 - Chave da transmissão guardada criptografada e presa ao console.
 
 ## Instalação
@@ -32,8 +35,16 @@ as configurações. O processo aparece como `twitchjb.elf` nas listas de process
 | Qualidade | 720p30 (3 Mbps), 720p60 e 1080p30 (4,5 Mbps), 1080p60 (6 Mbps) — recomendações da Twitch. No Wi-Fi, prefira 720p60. |
 | Reduzir o bitrate automaticamente | Ligado por padrão. Baixa 25% quando a fila de envio cresce e volta aos poucos após 2 minutos estáveis. |
 | Incluir menus do sistema | Transmite a tela inteira (Home, menus). Desligado: só a camada do jogo. |
+| Sem jogo aberto, mostrar a tela do sistema | Com "só o jogo", troca para a tela inteira enquanto nenhum jogo estiver aberto (evita tela preta) e volta ao abrir um jogo. Cada troca corta ~1–2 s de vídeo. |
 | Iniciar ao carregar o payload | Começa a live assim que o payload é enviado. |
 | Iniciar quando um jogo abrir | Começa a live quando um jogo é aberto (se estiver parada). |
+
+**Gravação (VOD):** em "Gravação", ligue a opção e escolha a pasta. "Escolher disco" lista os
+discos montados no console (SSD interno `/data`, M.2, USB) com o espaço livre; ao escolher um,
+a pasta `ps5-twitch-live` é criada nele. Os arquivos são `.flv` (abrem no VLC; para MP4:
+`ffmpeg -i arquivo.flv -c copy arquivo.mp4`), divididos a cada 3,8 GB (limite do FAT32) e a
+gravação para sozinha se o espaço livre ficar abaixo do mínimo. A gravação recebe tudo o que a
+captura produz, mesmo o que a rede descarta, e continua mesmo se a conexão com a Twitch cair.
 
 Sem nenhum jogo aberto, a live segue com áudio em silêncio. A troca de jogo causa um corte
 de 1–2 s no vídeo.
@@ -52,6 +63,9 @@ Para testar na rede local: [docs/mediamtx.md](docs/mediamtx.md).
   ps5-discord-ng, Share Play, Remote Play) ou ela ficou presa. Encerre a outra e, se persistir,
   reinicie o console.
 - **Live travando ou "rede lenta"**: use cabo ou 720p60, deixe o bitrate adaptativo ligado.
+- **Repouso**: ao voltar do modo de repouso, a live que estava ativa é encerrada e o PS5 avisa;
+  inicie de novo pelo painel. Se a captura ficar indisponível por mais de 1 minuto, a live também
+  é encerrada.
 - **Logs**: no painel, "Ver log" e "Log anterior" (a execução anterior, útil depois de uma
   queda), ou por FTP em `/data/ps5-twitch-live/ps5-twitch-live.log` e `.log.prev`.
   A chave nunca aparece no log.

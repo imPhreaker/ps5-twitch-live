@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0-rc1 — 2026-12-15
+
+- **Tela do sistema sem jogo:** no modo "só o jogo", a captura troca sozinha para a tela inteira
+  enquanto nenhum jogo estiver aberto (antes os espectadores viam tela preta) e volta ao abrir um jogo.
+- **Gravação local (VOD):** arquivos `.flv` na pasta escolhida no painel, com lista dos discos
+  montados (SSD interno, M.2, USB) e espaço livre; divisão a cada 3,8 GB, parada automática com
+  pouco espaço; independente da rede.
+- **Modo de repouso:** ao perceber que o console ficou suspenso, a live é encerrada e o PS5 avisa;
+  captura indisponível por mais de 1 minuto também encerra a live.
+
 ## 1.0.0 — 2026-12-15
 
 Primeira versão estável: igual à 1.0.0-rc2, validada no console (FW 13.60) em lives reais na
