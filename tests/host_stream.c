@@ -30,6 +30,11 @@ int main(int argc, char **argv) {
     c.seconds = (uint32_t)atoi(argv[3]);
     if (argc > 4) { c.dump_flv_s = 20; c.dump_path = argv[4]; }
     c.adaptive = getenv("PTL_ADAPTIVE") ? 1 : 0;
+    if (getenv("PTL_DEST2_URL") && getenv("PTL_DEST2_KEY")) {
+        c.dest2 = 1;
+        snprintf(c.dest2_url, sizeof(c.dest2_url), "%s", getenv("PTL_DEST2_URL"));
+        snprintf(c.dest2_key, sizeof(c.dest2_key), "%s", getenv("PTL_DEST2_KEY"));
+    }
     if (getenv("PTL_RECORD_DIR")) {
         c.record = 1;
         snprintf(c.record_dir, sizeof(c.record_dir), "%s", getenv("PTL_RECORD_DIR"));

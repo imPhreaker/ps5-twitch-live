@@ -48,13 +48,28 @@ typedef struct pkt {
     uint8_t data[];
 } pkt_t;
 
-static struct {
+/* One sender (RTMP connection + queue) per destination: [0] primary, [1] optional second. */
+typedef struct dest {
+    int idx;
+    const char *url, *key;
     pthread_mutex_t m;
     pthread_cond_t c;
     pkt_t *head, *tail;
     size_t bytes;
     unsigned count;
-} Q = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0 };
+    atomic_int active;     /* receives packets */
+    atomic_int flushed;    /* queue was flushed: wait for a keyframe */
+    atomic_int connected;
+    atomic_ullong sent, dropped, reconnects, congestion;
+    pthread_mutex_t em;    /* phase / err (second destination) */
+    int phase;
+    char err[160];
+} dest_t;
+
+static dest_t D[2] = {
+    { .idx = 0, .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER, .em = PTHREAD_MUTEX_INITIALIZER },
+    { .idx = 1, .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER, .em = PTHREAD_MUTEX_INITIALIZER },
+};
 
 static const stream_cfg_t *g_cfg;
 static avcap_t *_Atomic g_cap;
@@ -65,20 +80,21 @@ static atomic_uint g_cap_gen;
 static atomic_int g_show_home, g_gave_up;
 
 void stream_set_show_home(int on) { atomic_store(&g_show_home, on ? 1 : 0); }
+static stream_home_query_fn _Atomic g_home_query;
+void stream_set_home_query(stream_home_query_fn fn) { atomic_store(&g_home_query, fn); }
 static atomic_ullong g_cap_opened_us, st_cap_restarts;
 static volatile int *g_stop;
 static atomic_int g_quit;          /* internal stop for worker threads */
 static atomic_int g_want_idr;      /* sender asks the video thread for an IDR */
-static atomic_int g_flushed;       /* queue was flushed: sender must wait for a keyframe */
 
 /* clock mapping, updated by the video thread */
 static pthread_mutex_t g_clk_m = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_clk_pts, g_clk_mono;
 
 /* stats */
-static atomic_ullong st_v_frames, st_v_bytes, st_v_idr, st_a_pkts, st_a_silence, st_sent_bytes;
-static atomic_ullong st_dropped, st_reconnects, st_congestion;
-static atomic_int st_connected, st_audio_live;
+static atomic_ullong st_v_frames, st_v_bytes, st_v_idr, st_a_pkts, st_a_silence;
+static atomic_int st_audio_live;
+#define st_connected (D[0].connected) /* primary destination */
 
 static pthread_mutex_t g_stats_m = PTHREAD_MUTEX_INITIALIZER;
 static stream_stats_t g_stats;
@@ -99,26 +115,25 @@ void stream_get_stats(stream_stats_t *out) {
 
 static int stopping(void) { return atomic_load(&g_quit) || (g_stop && *g_stop); }
 
-static void queue_drain_locked(void) {
-    while (Q.head) {
-        pkt_t *p = Q.head;
-        Q.head = p->next;
+static void queue_drain_locked(dest_t *d) {
+    while (d->head) {
+        pkt_t *p = d->head;
+        d->head = p->next;
         free(p);
-        atomic_fetch_add(&st_dropped, 1);
+        atomic_fetch_add(&d->dropped, 1);
     }
-    Q.tail = NULL;
-    Q.bytes = 0;
-    Q.count = 0;
+    d->tail = NULL;
+    d->bytes = 0;
+    d->count = 0;
 }
 
-static void queue_drain(void) {
-    pthread_mutex_lock(&Q.m);
-    queue_drain_locked();
-    pthread_mutex_unlock(&Q.m);
+static void queue_drain(dest_t *d) {
+    pthread_mutex_lock(&d->m);
+    queue_drain_locked(d);
+    pthread_mutex_unlock(&d->m);
 }
 
-static void enqueue(uint8_t type, int key, uint32_t gen, int64_t ts_ms, const bytebuf_t *body) {
-    recorder_push(type, key, gen, ts_ms, body->p, body->len); /* before any network-side drop */
+static void dest_push(dest_t *d, uint8_t type, int key, uint32_t gen, int64_t ts_ms, const bytebuf_t *body) {
     pkt_t *p = malloc(sizeof(*p) + body->len);
     if (!p) return;
     p->next = NULL;
@@ -129,43 +144,58 @@ static void enqueue(uint8_t type, int key, uint32_t gen, int64_t ts_ms, const by
     p->len = body->len;
     memcpy(p->data, body->p, body->len);
 
-    pthread_mutex_lock(&Q.m);
-    if (Q.head && (Q.bytes > QUEUE_MAX_BYTES || ts_ms - Q.head->ts_ms > QUEUE_MAX_MS)) {
-        unsigned n = Q.count;
-        queue_drain_locked();
-        atomic_store(&g_flushed, 1);
+    pthread_mutex_lock(&d->m);
+    if (d->head && (d->bytes > QUEUE_MAX_BYTES || ts_ms - d->head->ts_ms > QUEUE_MAX_MS)) {
+        unsigned n = d->count;
+        queue_drain_locked(d);
+        atomic_store(&d->flushed, 1);
         atomic_store(&g_want_idr, 1);
-        unsigned long long c = atomic_fetch_add(&st_congestion, 1) + 1;
-        plog("[queue] overload (>%d ms or >%u MB queued): dropped %u packets, waiting for a keyframe (#%llu)\n",
-             QUEUE_MAX_MS, QUEUE_MAX_BYTES >> 20, n, c);
+        unsigned long long c = atomic_fetch_add(&d->congestion, 1) + 1;
+        plog("[queue%s] overload (>%d ms or >%u MB queued): dropped %u packets, waiting for a keyframe (#%llu)\n",
+             d->idx ? "2" : "", QUEUE_MAX_MS, QUEUE_MAX_BYTES >> 20, n, c);
     }
-    if (Q.tail) Q.tail->next = p; else Q.head = p;
-    Q.tail = p;
-    Q.bytes += p->len;
-    Q.count++;
-    pthread_cond_signal(&Q.c);
-    pthread_mutex_unlock(&Q.m);
+    if (d->tail) d->tail->next = p; else d->head = p;
+    d->tail = p;
+    d->bytes += p->len;
+    d->count++;
+    pthread_cond_signal(&d->c);
+    pthread_mutex_unlock(&d->m);
 }
 
-static pkt_t *dequeue(int timeout_ms) {
-    pthread_mutex_lock(&Q.m);
-    if (!Q.head) {
+static void enqueue(uint8_t type, int key, uint32_t gen, int64_t ts_ms, const bytebuf_t *body) {
+    recorder_push(type, key, gen, ts_ms, body->p, body->len); /* before any network-side drop */
+    for (int i = 0; i < 2; i++)
+        if (atomic_load(&D[i].active)) dest_push(&D[i], type, key, gen, ts_ms, body);
+}
+
+static pkt_t *dequeue(dest_t *d, int timeout_ms) {
+    pthread_mutex_lock(&d->m);
+    if (!d->head) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += (long)timeout_ms * 1000000L;
         ts.tv_sec += ts.tv_nsec / 1000000000L;
         ts.tv_nsec %= 1000000000L;
-        pthread_cond_timedwait(&Q.c, &Q.m, &ts);
+        pthread_cond_timedwait(&d->c, &d->m, &ts);
     }
-    pkt_t *p = Q.head;
+    pkt_t *p = d->head;
     if (p) {
-        Q.head = p->next;
-        if (!Q.head) Q.tail = NULL;
-        Q.bytes -= p->len;
-        Q.count--;
+        d->head = p->next;
+        if (!d->head) d->tail = NULL;
+        d->bytes -= p->len;
+        d->count--;
     }
-    pthread_mutex_unlock(&Q.m);
+    pthread_mutex_unlock(&d->m);
     return p;
+}
+
+static void dest_state(dest_t *d, int phase, const char *err) {
+    if (d->idx == 0) { set_phase(phase, err); return; }
+    pthread_mutex_lock(&d->em);
+    d->phase = phase;
+    if (err) snprintf(d->err, sizeof(d->err), "%s", err);
+    else if (phase == STREAM_LIVE) d->err[0] = '\0';
+    pthread_mutex_unlock(&d->em);
 }
 
 static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -364,7 +394,8 @@ static int send_headers(rtmp_t *r, flv_file_t *dump) {
 }
 
 static void *sender_thread(void *arg) {
-    (void)arg;
+    dest_t *d = arg;
+    const char *tag = d->idx ? "[rtmp2]" : "[rtmp]";
     rtmp_t *conn = NULL;
     flv_file_t *dump = NULL;
     int dump_done = 0, need_rebase = 1, need_key = 0, backoff_s = 2;
@@ -374,27 +405,27 @@ static void *sender_thread(void *arg) {
     int64_t base_ms = 0, last_v = -1, last_a = -1;
     rtmp_opts_t opts = { 5000, 5000, 8000, 4096 };
 
-    plog("[stream] sender started, target %s key=<%zu chars>\n", g_cfg->url, strlen(g_cfg->key));
+    plog("[stream] sender %d started, target %s key=<%zu chars>\n", d->idx + 1, d->url, strlen(d->key));
     while (!stopping()) {
         if (!conn) {
             uint64_t now = mono_us();
-            if (now < next_connect) { queue_drain(); usleep(100000); continue; }
+            if (now < next_connect) { queue_drain(d); usleep(100000); continue; }
             char err[256] = "";
             attempts++;
-            plog("[rtmp] connecting (attempt %u)...\n", attempts);
-            conn = rtmp_publish(g_cfg->url, g_cfg->key, &opts, err, sizeof(err));
+            plog("%s connecting (attempt %u)...\n", tag, attempts);
+            conn = rtmp_publish(d->url, d->key, &opts, err, sizeof(err));
             if (!conn) {
-                plog("[rtmp] connect failed: %s; retry in %d s\n", err, backoff_s);
-                set_phase(connections ? STREAM_RECONNECTING : STREAM_CONNECTING, err);
+                plog("%s connect failed: %s; retry in %d s\n", tag, err, backoff_s);
+                dest_state(d, connections ? STREAM_RECONNECTING : STREAM_CONNECTING, err);
                 next_connect = mono_us() + (uint64_t)backoff_s * 1000000ULL;
                 backoff_s = backoff_s * 2 > 10 ? 10 : backoff_s * 2; /* LAN and Twitch: retry at least every 10 s */
-                queue_drain();
+                queue_drain(d);
                 continue;
             }
             connections++;
             backoff_s = 2;
-            if (connections > 1) atomic_fetch_add(&st_reconnects, 1);
-            if (connections == 1 && g_cfg->dump_flv_s && g_cfg->dump_path) {
+            if (connections > 1) atomic_fetch_add(&d->reconnects, 1);
+            if (d->idx == 0 && connections == 1 && g_cfg->dump_flv_s && g_cfg->dump_path) {
                 dump = flv_file_open(g_cfg->dump_path, 1, 1);
                 plog("[flv] dump %s for %u s: %s\n", g_cfg->dump_path, g_cfg->dump_flv_s, dump ? "open" : "FAILED");
             }
@@ -404,30 +435,32 @@ static void *sender_thread(void *arg) {
                 next_connect = mono_us() + 2000000ULL;
                 continue;
             }
-            atomic_store(&st_connected, 1);
-            set_phase(STREAM_LIVE, NULL);
-            if (connections == 1) notify("ps5-twitch-live: AO VIVO");
-            else notify("ps5-twitch-live: reconectado (#%u)", connections - 1);
-            plog("[stream] LIVE (connection #%u); waiting for a keyframe\n", connections);
-            queue_drain();
+            atomic_store(&d->connected, 1);
+            dest_state(d, STREAM_LIVE, NULL);
+            if (d->idx == 0) {
+                if (connections == 1) notify("ps5-twitch-live: AO VIVO");
+                else notify("ps5-twitch-live: reconectado (#%u)", connections - 1);
+            }
+            plog("[stream] %sLIVE (connection #%u); waiting for a keyframe\n", d->idx ? "destination 2 " : "", connections);
+            queue_drain(d);
             need_rebase = 1;
             need_key = 0;
-            atomic_store(&g_flushed, 0);
+            atomic_store(&d->flushed, 0);
             sent_gen = atomic_load(&g_cap_gen); /* send_headers just sent the current SPS/PPS */
             atomic_store(&g_want_idr, 1);
         }
 
         if (rtmp_poll(conn) < 0) {
-            plog("[rtmp] server closed the connection; reconnecting\n");
+            plog("%s server closed the connection; reconnecting\n", tag);
             goto drop_conn;
         }
-        if (atomic_exchange(&g_flushed, 0)) need_key = 1;
-        pkt_t *p = dequeue(100);
+        if (atomic_exchange(&d->flushed, 0)) need_key = 1;
+        pkt_t *p = dequeue(d, 100);
         if (!p) continue;
         if (p->type == FLV_TAG_VIDEO && p->gen != sent_gen && !need_rebase) {
             /* first frame of a reopened capture: it must be a keyframe, preceded by the
              * new AVC sequence header at the same timestamp */
-            if (!p->key) { free(p); atomic_fetch_add(&st_dropped, 1); continue; }
+            if (!p->key) { free(p); atomic_fetch_add(&d->dropped, 1); continue; }
             int64_t r = p->ts_ms - base_ms;
             if (r <= last_v) { /* clock went backwards across the reopen: stay monotonic */
                 base_ms -= (last_v + 17) - r;
@@ -454,20 +487,20 @@ static void *sender_thread(void *arg) {
             plog("[stream] capture reopened: new AVC sequence header sent, video resumes on a keyframe\n");
         }
         if (need_rebase) {
-            if (p->type != FLV_TAG_VIDEO || !p->key) { free(p); atomic_fetch_add(&st_dropped, 1); continue; }
+            if (p->type != FLV_TAG_VIDEO || !p->key) { free(p); atomic_fetch_add(&d->dropped, 1); continue; }
             need_rebase = need_key = 0;
             sent_gen = p->gen;
             base_ms = p->ts_ms;
             last_v = last_a = -1;
             plog("[stream] keyframe found, timeline starts\n");
         } else if (need_key && p->type == FLV_TAG_VIDEO) {
-            if (!p->key) { free(p); atomic_fetch_add(&st_dropped, 1); continue; }
+            if (!p->key) { free(p); atomic_fetch_add(&d->dropped, 1); continue; }
             need_key = 0;
             plog("[stream] keyframe found, video resumes\n");
         }
         int64_t rel = p->ts_ms - base_ms;
         int64_t *last = p->type == FLV_TAG_VIDEO ? &last_v : &last_a;
-        if (rel < 0 || rel < *last) { free(p); atomic_fetch_add(&st_dropped, 1); continue; }
+        if (rel < 0 || rel < *last) { free(p); atomic_fetch_add(&d->dropped, 1); continue; }
         *last = rel;
 
         if (dump && !dump_done) {
@@ -482,23 +515,24 @@ static void *sender_thread(void *arg) {
         }
 
         int rc = rtmp_send(conn, p->type, (uint32_t)rel, p->data, p->len);
-        if (rc == 0) atomic_fetch_add(&st_sent_bytes, p->len);
+        if (rc == 0) atomic_fetch_add(&d->sent, p->len);
         free(p);
         if (rc == 0) continue;
-        plog("[rtmp] send failed (%d); reconnecting\n", rc);
+        plog("%s send failed (%d); reconnecting\n", tag, rc);
 drop_conn:
-        set_phase(STREAM_RECONNECTING, "conexao com o servidor perdida, reconectando");
-        notify("ps5-twitch-live: conexao perdida, reconectando...");
+        dest_state(d, STREAM_RECONNECTING, "conexao com o servidor perdida, reconectando");
+        if (d->idx == 0) notify("ps5-twitch-live: conexao perdida, reconectando...");
         if (dump) { flv_file_close(dump); dump = NULL; dump_done = 1; plog("[flv] dump closed (connection lost)\n"); }
         rtmp_close(conn);
         conn = NULL;
-        atomic_store(&st_connected, 0);
+        atomic_store(&d->connected, 0);
         next_connect = mono_us() + 1000000ULL;
     }
     if (dump) { flv_file_close(dump); plog("[flv] dump closed\n"); }
     if (conn) rtmp_close(conn);
-    atomic_store(&st_connected, 0);
-    plog("[stream] sender stopped (%u connections, %u attempts)\n", connections, attempts);
+    atomic_store(&d->connected, 0);
+    dest_state(d, STREAM_IDLE, NULL);
+    plog("[stream] sender %d stopped (%u connections, %u attempts)\n", d->idx + 1, connections, attempts);
     return NULL;
 }
 
@@ -526,7 +560,7 @@ static int wait_flag_ms(atomic_int *f, int ms) {
 /* Runs on the stream_run thread while g_cap_lost is set (game start/exit, source change). */
 #define CAPTURE_GIVE_UP_US 60000000ULL /* capture gone this long (rest mode, crash): end the stream */
 
-static int reopen_capture(const avcap_cfg_t *ac, const char *why) {
+static int reopen_capture(avcap_cfg_t *ac, const char *why) {
     unsigned long long n = atomic_fetch_add(&st_cap_restarts, 1) + 1;
     plog("[stream] %s: reopening the capture (#%llu)\n", why, n);
     int vp = wait_flag_ms(&g_video_parked, 1000);
@@ -540,6 +574,12 @@ static int reopen_capture(const avcap_cfg_t *ac, const char *why) {
     avcap_t *c = NULL;
     uint64_t t_begin = mono_us();
     for (unsigned attempt = 1; !stopping(); attempt++) {
+        stream_home_query_fn q = atomic_load(&g_home_query);
+        if (q && !g_cfg->full_screen) { /* decide the source now, not 2 s later in a second reopen */
+            int sh = q();
+            atomic_store(&g_show_home, sh);
+            ac->full_screen = sh ? 1u : 0u;
+        }
         c = avcap_open(ac);
         if (c) break;
         if (mono_us() - t_begin > CAPTURE_GIVE_UP_US) {
@@ -587,9 +627,22 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     g_stats.started_us = mono_us();
     pthread_mutex_unlock(&g_stats_m);
     atomic_store(&st_v_frames, 0); atomic_store(&st_v_bytes, 0); atomic_store(&st_v_idr, 0);
-    atomic_store(&st_a_pkts, 0); atomic_store(&st_a_silence, 0); atomic_store(&st_sent_bytes, 0);
-    atomic_store(&st_dropped, 0); atomic_store(&st_reconnects, 0); atomic_store(&st_congestion, 0);
-    atomic_store(&st_connected, 0); atomic_store(&st_audio_live, 0);
+    atomic_store(&st_a_pkts, 0); atomic_store(&st_a_silence, 0); atomic_store(&st_audio_live, 0);
+    for (int i = 0; i < 2; i++) {
+        dest_t *d = &D[i];
+        queue_drain(d);
+        atomic_store(&d->sent, 0); atomic_store(&d->dropped, 0); atomic_store(&d->reconnects, 0);
+        atomic_store(&d->congestion, 0); atomic_store(&d->connected, 0); atomic_store(&d->flushed, 0);
+        d->phase = STREAM_IDLE;
+        d->err[0] = '\0';
+    }
+    D[0].url = cfg->url;
+    D[0].key = cfg->key;
+    D[1].url = cfg->dest2_url;
+    D[1].key = cfg->dest2_key;
+    int two = cfg->dest2 && cfg->dest2_url[0] && cfg->dest2_key[0];
+    atomic_store(&D[0].active, 0);
+    atomic_store(&D[1].active, 0);
 
     if (avcap_global_init() != 0) { set_phase(STREAM_IDLE, "falha ao carregar a captura (libSceAvcap2)"); return -1; }
     int want_full0 = cfg->full_screen || atomic_load(&g_show_home);
@@ -620,10 +673,17 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     }
     set_phase(STREAM_CONNECTING, NULL);
 
-    pthread_t vt, at, st;
+    atomic_store(&D[0].active, 1);
+    if (two) {
+        atomic_store(&D[1].active, 1);
+        D[1].phase = STREAM_CONNECTING;
+        plog("[stream] second destination: %s key=<%zu chars>\n", cfg->dest2_url, strlen(cfg->dest2_key));
+    }
+    pthread_t vt, at, st, st2;
     int v_ok = pthread_create(&vt, NULL, video_thread, NULL) == 0;
     int a_ok = pthread_create(&at, NULL, audio_thread, NULL) == 0;
-    int s_ok = pthread_create(&st, NULL, sender_thread, NULL) == 0;
+    int s_ok = pthread_create(&st, NULL, sender_thread, &D[0]) == 0;
+    int s2_ok = two && pthread_create(&st2, NULL, sender_thread, &D[1]) == 0;
     if (!v_ok || !a_ok || !s_ok) {
         plog("[stream] thread creation failed\n");
         atomic_store(&g_quit, 1);
@@ -642,8 +702,8 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     pthread_mutex_unlock(&g_stats_m);
 
     uint64_t t0 = mono_us(), last = t0, last_log = t0;
-    unsigned long long pf = 0, pb = 0, pa = 0, ps = 0, psb = 0;
-    unsigned long long lf = 0, lb = 0, la = 0, ls = 0, lsb = 0;
+    unsigned long long pf = 0, pb = 0, pa = 0, ps = 0, psb = 0, psb2 = 0;
+    unsigned long long lf = 0, lb = 0, la = 0, ls = 0, lsb = 0, lsb2 = 0;
     while (!stopping()) {
         usleep(250000);
         uint64_t now = mono_us();
@@ -681,12 +741,18 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
         pthread_mutex_unlock(&g_stats_m);
         unsigned long long f = atomic_load(&st_v_frames), b = atomic_load(&st_v_bytes);
         unsigned long long a = atomic_load(&st_a_pkts), s_ = atomic_load(&st_a_silence);
-        unsigned long long sb = atomic_load(&st_sent_bytes);
-        pthread_mutex_lock(&Q.m);
-        unsigned qn = Q.count;
-        size_t qb = Q.bytes;
-        int64_t qms = (Q.head && Q.tail) ? Q.tail->ts_ms - Q.head->ts_ms : 0;
-        pthread_mutex_unlock(&Q.m);
+        unsigned long long sb = atomic_load(&D[0].sent), sb2 = atomic_load(&D[1].sent);
+        unsigned qn = 0;
+        size_t qb = 0;
+        int64_t qms = 0; /* worst destination: the encoder bitrate must suit the slowest link */
+        for (int i = 0; i < 2; i++) {
+            if (!atomic_load(&D[i].active)) continue;
+            pthread_mutex_lock(&D[i].m);
+            int64_t q = (D[i].head && D[i].tail) ? D[i].tail->ts_ms - D[i].head->ts_ms : 0;
+            if (q > qms) qms = q;
+            if (i == 0) { qn = D[0].count; qb = D[0].bytes; }
+            pthread_mutex_unlock(&D[i].m);
+        }
 
         if (now - last >= 1000000ULL) { /* per-second numbers for the panel */
             double dt = (double)(now - last) / 1e6;
@@ -696,15 +762,21 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
             g_stats.sent_kbps = (uint32_t)((double)(sb - psb) * 8.0 / dt / 1000.0);
             g_stats.queue_ms = (uint32_t)(qms > 0 ? qms : 0);
             g_stats.audio_mode = atomic_load(&st_audio_live) ? 1 : ((s_ - ps) ? 2 : 0);
-            g_stats.reconnects = atomic_load(&st_reconnects);
-            g_stats.overloads = atomic_load(&st_congestion);
-            g_stats.dropped = atomic_load(&st_dropped);
+            g_stats.reconnects = atomic_load(&D[0].reconnects);
+            g_stats.overloads = atomic_load(&D[0].congestion);
+            g_stats.dropped = atomic_load(&D[0].dropped);
+            g_stats.dest2_sent_kbps = (uint32_t)((double)(sb2 - psb2) * 8.0 / dt / 1000.0);
+            g_stats.dest2_reconnects = atomic_load(&D[1].reconnects);
+            pthread_mutex_lock(&D[1].em);
+            g_stats.dest2_phase = two ? D[1].phase : STREAM_IDLE;
+            snprintf(g_stats.dest2_error, sizeof(g_stats.dest2_error), "%s", D[1].err);
+            pthread_mutex_unlock(&D[1].em);
             pthread_mutex_unlock(&g_stats_m);
-            pf = f; pb = b; pa = a; ps = s_; psb = sb;
+            pf = f; pb = b; pa = a; ps = s_; psb = sb; psb2 = sb2;
             last = now;
 
             if (cfg->adaptive && atomic_load(&st_connected)) {
-                unsigned long long ov = atomic_load(&st_congestion);
+                unsigned long long ov = atomic_load(&D[0].congestion) + atomic_load(&D[1].congestion);
                 high_queue_s = qms > 1500 ? high_queue_s + 1 : 0;
                 if (qms > 300) calm_since = now;
                 uint32_t next = cur_kbps;
@@ -749,7 +821,13 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
                  (double)(f - lf) / dt, (double)(b - lb) * 8.0 / dt / 1000.0, atomic_load(&st_v_idr),
                  atomic_load(&st_audio_live) ? "AAC" : "silence", (double)(a - la) / dt, (double)(s_ - ls) / dt,
                  (double)(sb - lsb) * 8.0 / dt / 1000.0, qn, qb / 1024, (long long)qms,
-                 atomic_load(&st_dropped), atomic_load(&st_reconnects), atomic_load(&st_congestion));
+                 atomic_load(&D[0].dropped), atomic_load(&D[0].reconnects), atomic_load(&D[0].congestion));
+            if (two)
+                plog("[stream] destination 2: %s, sent %.0f kbps, reconnects %llu, overloads %llu\n",
+                     atomic_load(&D[1].connected) ? "LIVE" : "OFFLINE",
+                     (double)(atomic_load(&D[1].sent) - lsb2) * 8.0 / dt / 1000.0,
+                     atomic_load(&D[1].reconnects), atomic_load(&D[1].congestion));
+            lsb2 = atomic_load(&D[1].sent);
             lf = f; lb = b; la = a; ls = s_; lsb = sb;
             last_log = now;
         }
@@ -757,13 +835,18 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     (void)pa;
 
     atomic_store(&g_quit, 1);
-    pthread_cond_broadcast(&Q.c);
+    atomic_store(&D[0].active, 0);
+    atomic_store(&D[1].active, 0);
+    pthread_cond_broadcast(&D[0].c);
+    pthread_cond_broadcast(&D[1].c);
     if (s_ok) pthread_join(st, NULL);
+    if (s2_ok) pthread_join(st2, NULL);
     if (v_ok) pthread_join(vt, NULL); /* ReadVideo returns within one frame */
     /* ReadAudio blocks up to one packet (21 ms) while a game runs; with no game the
      * audio thread only sleeps, so joining is safe. */
     if (a_ok) pthread_join(at, NULL);
-    queue_drain();
+    queue_drain(&D[0]);
+    queue_drain(&D[1]);
     recorder_stop();
     avcap_close(atomic_load(&g_cap));
     atomic_store(&g_cap, NULL);
