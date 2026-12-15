@@ -1,7 +1,7 @@
 #ifndef PTL_VERSION_H
 #define PTL_VERSION_H
 
-#define PTL_VERSION "0.3.0-phase3"
+#define PTL_VERSION "1.0.0-rc1"
 
 #ifndef PTL_GIT_SHA
 #define PTL_GIT_SHA "dev"
