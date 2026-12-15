@@ -20,10 +20,14 @@
 
 #include "control.h"
 #include "log.h"
+#include "tls.h"
 #include "web_panel.h"
 
 #define MAX_REQ (16 * 1024)
 #define LOG_TAIL (256 * 1024)
+#define MAX_SESS 8
+#define TOK_LEN 32 /* hex chars of a session token (16 random bytes) */
+#define MAX_INGESTS 64
 
 #ifdef MSG_NOSIGNAL
 #define SEND_FLAGS MSG_NOSIGNAL
@@ -58,6 +62,7 @@ static const char *reason(int code) {
     switch (code) {
     case 200: return "OK";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
@@ -66,8 +71,9 @@ static const char *reason(int code) {
     }
 }
 
-static void respond(int fd, int code, const char *ctype, const char *body, size_t len) {
-    char hdr[384];
+static void respond_h(int fd, int code, const char *ctype, const char *body, size_t len,
+                      const char *extra) {
+    char hdr[640];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
                      "Content-Type: %s\r\n"
@@ -75,12 +81,17 @@ static void respond(int fd, int code, const char *ctype, const char *body, size_
                      "Connection: close\r\n"
                      "Cache-Control: no-store\r\n"
                      "X-Content-Type-Options: nosniff\r\n"
-                     "%s"
+                     "%s%s"
                      "\r\n",
-                     code, reason(code), ctype, len, code == 405 ? "Allow: GET, POST\r\n" : "");
+                     code, reason(code), ctype, len, code == 405 ? "Allow: GET, POST\r\n" : "",
+                     extra ? extra : "");
     if (n < 0 || (size_t)n >= sizeof(hdr)) return;
     if (send_all(fd, hdr, (size_t)n) < 0) return;
     if (len) send_all(fd, body, len);
+}
+
+static void respond(int fd, int code, const char *ctype, const char *body, size_t len) {
+    respond_h(fd, code, ctype, body, len, NULL);
 }
 
 static void respond_text(int fd, int code, const char *msg) {
@@ -149,11 +160,16 @@ static const char *state_name(int s) {
     }
 }
 
-static void send_status(int fd) {
+/* pre: a status snapshot the caller already took for this request, or NULL to take one. */
+static void send_status(int fd, const ptl_status_t *pre) {
     ptl_status_t st;
-    memset(&st, 0, sizeof(st));
-    ctl_get_status(&st);
-    char buf[8192];
+    if (pre) {
+        st = *pre;
+    } else {
+        memset(&st, 0, sizeof(st));
+        ctl_get_status(&st);
+    }
+    static char buf[12288];
     jb_t j = {buf, sizeof(buf), 0};
     buf[0] = 0;
     jb_fmt(&j, "{\"state\":%d,\"state_name\":", st.state);
@@ -186,6 +202,22 @@ static void send_status(int fd) {
     jb_fmt(&j, ",\"record_bytes\":%llu,\"record_free_mb\":%llu,\"record_error\":",
            (unsigned long long)st.record_bytes, (unsigned long long)st.record_free_mb);
     jb_str(&j, st.record_error);
+    jb_fmt(&j, ",\"dest2_state\":%d,\"dest2_sent_kbps\":%u,\"dest2_reconnects\":%llu,\"dest2_error\":",
+           st.dest2_state, (unsigned)st.dest2_sent_kbps, (unsigned long long)st.dest2_reconnects);
+    jb_str(&j, st.dest2_error);
+    jb_fmt(&j, ",\"key2_set\":%s,\"key2_hint\":", st.key2_set ? "true" : "false");
+    jb_str(&j, st.key2_hint);
+    jb_fmt(&j, ",\"twitch_state\":%d,\"twitch_login\":", st.twitch_state);
+    jb_str(&j, st.twitch_login);
+    jb_raw(&j, ",\"twitch_user_code\":");
+    jb_str(&j, st.twitch_user_code);
+    jb_raw(&j, ",\"twitch_verify_url\":");
+    jb_str(&j, st.twitch_verify_url);
+    jb_raw(&j, ",\"twitch_msg\":");
+    jb_str(&j, st.twitch_msg);
+    jb_fmt(&j, ",\"password_set\":%s,\"mic_state\":%d,\"mic_msg\":", st.password_set ? "true" : "false",
+           st.mic_state);
+    jb_str(&j, st.mic_msg);
     jb_raw(&j, ",\"settings\":{\"url\":");
     jb_str(&j, st.settings.url);
     jb_raw(&j, ",\"preset\":");
@@ -199,8 +231,13 @@ static void send_status(int fd) {
            (unsigned)st.settings.shortcut_ms, st.settings.home_when_idle ? "true" : "false",
            st.settings.record ? "true" : "false");
     jb_str(&j, st.settings.record_dir);
-    jb_fmt(&j, ",\"record_split_mb\":%u,\"record_min_free_mb\":%u},\"version\":",
-           (unsigned)st.settings.record_split_mb, (unsigned)st.settings.record_min_free_mb);
+    jb_fmt(&j, ",\"record_split_mb\":%u,\"record_min_free_mb\":%u,\"dest2\":%s,\"dest2_url\":",
+           (unsigned)st.settings.record_split_mb, (unsigned)st.settings.record_min_free_mb,
+           st.settings.dest2 ? "true" : "false");
+    jb_str(&j, st.settings.dest2_url);
+    jb_fmt(&j, ",\"twitch_auto\":%s,\"twitch_client_id\":", st.settings.twitch_auto ? "true" : "false");
+    jb_str(&j, st.settings.twitch_client_id);
+    jb_raw(&j, "},\"version\":");
     jb_str(&j, st.version);
     jb_raw(&j, "}");
     respond(fd, 200, "application/json; charset=utf-8", buf, j.len);
@@ -230,7 +267,7 @@ static void send_storage(int fd) {
     respond(fd, 200, "application/json; charset=utf-8", buf, j.len);
 }
 
-static void send_result(int fd, int rc, const char *err) {
+static void send_result_h(int fd, int rc, const char *err, const char *extra) {
     char buf[1024];
     jb_t j = {buf, sizeof(buf), 0};
     buf[0] = 0;
@@ -241,6 +278,30 @@ static void send_result(int fd, int rc, const char *err) {
         jb_str(&j, err && err[0] ? err : "Erro desconhecido.");
         jb_raw(&j, "}");
     }
+    respond_h(fd, 200, "application/json; charset=utf-8", buf, j.len, extra);
+}
+
+static void send_result(int fd, int rc, const char *err) { send_result_h(fd, rc, err, NULL); }
+
+static void send_ingests(int fd) {
+    static ptl_ingest_t ing[MAX_INGESTS];
+    static char buf[32768];
+    memset(ing, 0, sizeof(ing));
+    int n = ctl_list_ingests(ing, MAX_INGESTS);
+    if (n < 0) n = 0;
+    if (n > MAX_INGESTS) n = MAX_INGESTS;
+    jb_t j = {buf, sizeof(buf), 0};
+    buf[0] = 0;
+    jb_raw(&j, "{\"ingests\":[");
+    for (int i = 0; i < n; i++) {
+        if (i) jb_raw(&j, ",");
+        jb_raw(&j, "{\"name\":");
+        jb_str(&j, ing[i].name);
+        jb_raw(&j, ",\"url\":");
+        jb_str(&j, ing[i].url);
+        jb_fmt(&j, ",\"rtt_ms\":%d}", ing[i].rtt_ms);
+    }
+    jb_raw(&j, "]}");
     respond(fd, 200, "application/json; charset=utf-8", buf, j.len);
 }
 
@@ -325,7 +386,101 @@ static int parse_uint(const char *s, uint32_t *out) {
     return 0;
 }
 
+/* ---------- sessions (optional panel password) ---------- */
+
+static struct {
+    char tok[TOK_LEN + 1];
+    int used;
+    unsigned long seq;
+} g_sess[MAX_SESS];
+static unsigned long g_sess_seq;
+static unsigned g_login_fails;
+
+static int ct_eq(const char *a, const char *b, size_t n) {
+    unsigned char d = 0;
+    for (size_t i = 0; i < n; i++) d |= (unsigned char)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+/* Index of the session with this token, or -1. Compares against every slot (no early exit). */
+static int sess_find(const char *tok) {
+    int found = -1;
+    for (int i = 0; i < MAX_SESS; i++) {
+        int eq = ct_eq(g_sess[i].tok, tok, TOK_LEN);
+        if (eq && g_sess[i].used) found = i;
+    }
+    return found;
+}
+
+/* Creates a session (evicting the oldest when full); tok gets TOK_LEN hex chars. 0 or -1. */
+static int sess_new(char *tok) {
+    uint8_t rnd[TOK_LEN / 2];
+    static const char hx[] = "0123456789abcdef";
+    if (crypto_random(rnd, sizeof(rnd)) != 0) return -1;
+    for (size_t i = 0; i < sizeof(rnd); i++) {
+        tok[2 * i] = hx[rnd[i] >> 4];
+        tok[2 * i + 1] = hx[rnd[i] & 15];
+    }
+    tok[TOK_LEN] = 0;
+    wipe(rnd, sizeof(rnd));
+    int slot = -1;
+    for (int i = 0; i < MAX_SESS; i++) {
+        if (!g_sess[i].used) { slot = i; break; }
+        if (slot < 0 || g_sess[i].seq < g_sess[slot].seq) slot = i;
+    }
+    memcpy(g_sess[slot].tok, tok, TOK_LEN + 1);
+    g_sess[slot].used = 1;
+    g_sess[slot].seq = ++g_sess_seq;
+    return 0;
+}
+
+static void sess_clear_except(int keep) {
+    for (int i = 0; i < MAX_SESS; i++) {
+        if (i == keep) continue;
+        wipe(&g_sess[i], sizeof(g_sess[i]));
+    }
+}
+
+/* Reads the ptl_s cookie of the request; returns the session index or -1. */
+static int sess_from_req(const char *hdrs, const char *end) {
+    const char *v = header_get(hdrs, end, "cookie:");
+    if (!v) return -1;
+    const char *eol = memchr(v, '\n', (size_t)(end - v));
+    if (!eol) eol = end;
+    for (const char *p = v; p + 6 + TOK_LEN <= eol; p++) {
+        if (memcmp(p, "ptl_s=", 6) != 0) continue;
+        if (p != v && p[-1] != ' ' && p[-1] != ';') continue;
+        char tok[TOK_LEN + 1];
+        int ok = 1;
+        for (int i = 0; i < TOK_LEN; i++) {
+            if (hexval((unsigned char)p[6 + i]) < 0) { ok = 0; break; }
+            tok[i] = p[6 + i];
+        }
+        tok[TOK_LEN] = 0;
+        const char *after = p + 6 + TOK_LEN;
+        if (ok && after < eol && hexval((unsigned char)*after) >= 0) ok = 0;
+        if (ok) return sess_find(tok);
+    }
+    return -1;
+}
+
+static void cookie_hdr(char *out, size_t cap, const char *tok) {
+    snprintf(out, cap, "Set-Cookie: ptl_s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d\r\n", tok,
+             tok[0] ? 2592000 : 0);
+}
+
+static int password_is_set(ptl_status_t *st) {
+    memset(st, 0, sizeof(*st));
+    ctl_get_status(st);
+    return st->password_set ? 1 : 0;
+}
+
 /* ---------- routes ---------- */
+
+static void send_bad_request(int fd) {
+    const char *m = "{\"ok\":false,\"error\":\"Requisi\\u00e7\\u00e3o inv\\u00e1lida.\"}";
+    respond(fd, 400, "application/json; charset=utf-8", m, strlen(m));
+}
 
 static void route_settings(int fd, const char *body, size_t blen) {
     ptl_status_t st;
@@ -382,19 +537,117 @@ static void route_settings(int fd, const char *body, size_t blen) {
     if (r < 0 || (r == 1 && parse_uint(tmp, &s.record_split_mb) < 0)) bad = 1;
     r = form_get(body, blen, "record_min_free_mb", tmp, sizeof(tmp));
     if (r < 0 || (r == 1 && parse_uint(tmp, &s.record_min_free_mb) < 0)) bad = 1;
+    r = form_get(body, blen, "dest2", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.dest2 = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    char nd2[sizeof(s.dest2_url)];
+    r = form_get(body, blen, "dest2_url", nd2, sizeof(nd2));
+    if (r < 0) bad = 1;
+    if (r == 1) memcpy(s.dest2_url, nd2, sizeof(s.dest2_url));
+    r = form_get(body, blen, "twitch_auto", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.twitch_auto = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    char ncid[sizeof(s.twitch_client_id)];
+    r = form_get(body, blen, "twitch_client_id", ncid, sizeof(ncid));
+    if (r < 0) bad = 1;
+    if (r == 1) memcpy(s.twitch_client_id, ncid, sizeof(s.twitch_client_id));
     r = form_get(body, blen, "key", key, sizeof(key));
     if (r < 0) bad = 1;
 
     if (bad) {
         wipe(key, sizeof(key));
-        const char *m = "{\"ok\":false,\"error\":\"Requisi\\u00e7\\u00e3o inv\\u00e1lida.\"}";
-        respond(fd, 400, "application/json; charset=utf-8", m, strlen(m));
+        send_bad_request(fd);
         return;
     }
     rc = ctl_save(&s, key[0] ? key : NULL, err, sizeof(err));
     wipe(key, sizeof(key));
     plog("[http] settings saved rc=%d", rc);
     send_result(fd, rc, err);
+}
+
+static void route_key2(int fd, const char *body, size_t blen) {
+    char key[512];
+    char err[200] = "";
+    int r = form_get(body, blen, "key", key, sizeof(key));
+    if (r != 1) {
+        wipe(key, sizeof(key));
+        send_bad_request(fd);
+        return;
+    }
+    int rc = ctl_set_key2(key[0] ? key : NULL, err, sizeof(err));
+    wipe(key, sizeof(key));
+    plog("[http] key2 %s rc=%d", r == 1 && rc >= 0 ? "updated" : "update failed", rc);
+    send_result(fd, rc, err);
+}
+
+static void route_login(int fd, const char *body, size_t blen) {
+    char pw[128];
+    int r = form_get(body, blen, "password", pw, sizeof(pw));
+    if (r < 0) {
+        wipe(pw, sizeof(pw));
+        send_bad_request(fd);
+        return;
+    }
+    ptl_status_t pst;
+    if (!password_is_set(&pst)) {
+        wipe(pw, sizeof(pw));
+        send_result(fd, 0, "");
+        return;
+    }
+    int good = r == 1 && pw[0] && ctl_password_check(pw) == 1;
+    wipe(pw, sizeof(pw));
+    if (good) {
+        char tok[TOK_LEN + 1], ck[160];
+        g_login_fails = 0;
+        if (sess_new(tok) < 0) {
+            send_result(fd, -1, "Falha ao criar a sess\xc3\xa3o.");
+            return;
+        }
+        cookie_hdr(ck, sizeof(ck), tok);
+        plog("[http] login ok");
+        send_result_h(fd, 0, "", ck);
+        return;
+    }
+    if (g_login_fails >= 5) sleep(1); /* brute-force brake */
+    if (g_login_fails < 1000000) g_login_fails++;
+    plog("[http] login failed (%u)", g_login_fails);
+    const char *m = "{\"ok\":false,\"error\":\"Senha incorreta.\"}";
+    respond(fd, 401, "application/json; charset=utf-8", m, strlen(m));
+}
+
+static void route_password(int fd, const char *body, size_t blen, int sidx) {
+    char pw[128], err[200] = "", ck[160];
+    int r = form_get(body, blen, "password", pw, sizeof(pw));
+    if (r != 1) {
+        wipe(pw, sizeof(pw));
+        send_bad_request(fd);
+        return;
+    }
+    int has = pw[0] != 0;
+    int rc = ctl_password_set(pw, err, sizeof(err));
+    wipe(pw, sizeof(pw));
+    plog("[http] password %s rc=%d", has ? "set" : "removed", rc);
+    if (rc < 0) {
+        send_result(fd, rc, err);
+        return;
+    }
+    if (!has) {
+        sess_clear_except(-1);
+        cookie_hdr(ck, sizeof(ck), "");
+        send_result_h(fd, 0, "", ck);
+    } else if (sidx >= 0) {
+        sess_clear_except(sidx); /* other sessions end; the current one stays valid */
+        send_result(fd, 0, "");
+    } else {
+        char tok[TOK_LEN + 1];
+        sess_clear_except(-1);
+        if (sess_new(tok) == 0) {
+            cookie_hdr(ck, sizeof(ck), tok);
+            send_result_h(fd, 0, "", ck);
+        } else {
+            send_result(fd, 0, "");
+        }
+    }
 }
 
 static void route_log(int fd, int prev) {
@@ -509,13 +762,32 @@ static void handle(int fd) {
     }
     const char *body = req + hlen;
 
+    /* optional panel password: everything but the page itself and the login needs a session */
+    int sidx = -1;
+    static ptl_status_t gst;
+    int have_gst = 0;
+    if (!(is_post ? strcmp(path, "/api/login") == 0 : strcmp(path, "/") == 0)) {
+        have_gst = 1;
+        if (password_is_set(&gst)) sidx = -2;
+    }
+    if (sidx == -2) {
+        sidx = sess_from_req(req, hdr_end);
+        if (sidx < 0) {
+            const char *m = "{\"ok\":false,\"login\":true}";
+            respond(fd, 401, "application/json; charset=utf-8", m, strlen(m));
+            return;
+        }
+    }
+
     if (!is_post) {
         if (strcmp(path, "/") == 0) {
             respond(fd, 200, "text/html; charset=utf-8", WEB_PANEL_HTML, sizeof(WEB_PANEL_HTML) - 1);
         } else if (strcmp(path, "/api/status") == 0) {
-            send_status(fd);
+            send_status(fd, have_gst ? &gst : NULL);
         } else if (strcmp(path, "/api/storage") == 0) {
             send_storage(fd);
+        } else if (strcmp(path, "/api/ingests") == 0) {
+            send_ingests(fd);
         } else if (strcmp(path, "/api/log") == 0) {
             route_log(fd, 0);
         } else if (strcmp(path, "/api/log/prev") == 0) {
@@ -528,6 +800,31 @@ static void handle(int fd) {
 
     if (strcmp(path, "/api/settings") == 0) {
         route_settings(fd, body, clen);
+    } else if (strcmp(path, "/api/key2") == 0) {
+        route_key2(fd, body, clen);
+    } else if (strcmp(path, "/api/login") == 0) {
+        route_login(fd, body, clen);
+    } else if (strcmp(path, "/api/logout") == 0) {
+        char ck[160];
+        if (sidx >= 0) wipe(&g_sess[sidx], sizeof(g_sess[sidx]));
+        cookie_hdr(ck, sizeof(ck), "");
+        send_result_h(fd, 0, "", ck);
+    } else if (strcmp(path, "/api/password") == 0) {
+        route_password(fd, body, clen, sidx);
+    } else if (strcmp(path, "/api/twitch/connect") == 0) {
+        char err[200] = "";
+        int rc = ctl_twitch_connect(err, sizeof(err));
+        plog("[http] twitch connect rc=%d", rc);
+        send_result(fd, rc, err);
+    } else if (strcmp(path, "/api/twitch/disconnect") == 0) {
+        int rc = ctl_twitch_disconnect();
+        plog("[http] twitch disconnect rc=%d", rc);
+        send_result(fd, rc, "Nao foi possivel desconectar.");
+    } else if (strcmp(path, "/api/mic_probe") == 0) {
+        char err[200] = "";
+        int rc = ctl_mic_probe(err, sizeof(err));
+        plog("[http] mic probe rc=%d", rc);
+        send_result(fd, rc, err);
     } else if (strcmp(path, "/api/key/clear") == 0) {
         int rc = ctl_clear_key();
         plog("[http] key cleared rc=%d", rc);

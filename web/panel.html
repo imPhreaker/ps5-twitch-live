@@ -59,12 +59,28 @@ footer a,footer button.lnk{color:#bf94ff;background:none;border:0;padding:0;min-
 footer button.lnk.q{color:var(--dim)}
 a{color:#bf94ff}
 .hide{display:none}
+#login{max-width:360px;margin:18vh auto 0;text-align:center}
+#login input{text-align:center}
+#login button{width:100%;margin-top:12px}
+.code{font-size:2.4rem;font-weight:700;letter-spacing:.18em;text-align:center;margin:10px 0 4px;font-variant-numeric:tabular-nums}
+.ing{display:block;width:100%;text-align:left;margin-top:6px;font-size:.85rem}
+.ing:disabled{opacity:.4}
 </style>
 </head>
 <body>
 <main>
 <header><h1>PS5 &rarr; Twitch</h1><span class="ver" id="ver"></span></header>
 
+<section class="card hide" id="login">
+  <form id="lform" autocomplete="off" novalidate>
+    <div style="font-weight:600;margin-bottom:10px">Painel protegido</div>
+    <input type="password" id="lpw" autocomplete="current-password" placeholder="Senha" aria-label="Senha">
+    <button type="submit" id="blogin">Entrar</button>
+    <div class="msg" id="lmsg"></div>
+  </form>
+</section>
+
+<div id="app">
 <section class="card" id="status">
   <div class="top"><span class="badge off" id="badge">...</span><span class="timer hide" id="timer">00:00:00</span></div>
   <canvas id="spark" width="560" height="64"></canvas>
@@ -92,10 +108,14 @@ a{color:#bf94ff}
   <summary>Transmiss&atilde;o</summary>
   <div class="inner">
     <label for="server">Servidor</label>
-    <select id="server">
-      <option value="auto">Twitch &mdash; autom&aacute;tico</option>
-      <option value="custom">Personalizado</option>
-    </select>
+    <div class="row">
+      <select id="server">
+        <option value="auto">Twitch &mdash; autom&aacute;tico</option>
+        <option value="custom">Personalizado</option>
+      </select>
+      <button type="button" class="sec" id="bsrv">Testar servidores</button>
+    </div>
+    <div id="ingl" class="small"></div>
     <input type="text" id="url" class="hide" placeholder="rtmps://servidor/app" autocapitalize="off" autocorrect="off" spellcheck="false" style="margin-top:8px">
 
     <label for="key">Chave da transmiss&atilde;o</label>
@@ -148,6 +168,45 @@ a{color:#bf94ff}
   </div>
 </details>
 
+<details class="card" id="dd2">
+  <summary>Segundo destino</summary>
+  <div class="inner">
+    <label class="chk" style="margin-top:0"><input type="checkbox" id="d2"><span>Transmitir tamb&eacute;m para outro servidor</span></label>
+    <label for="d2url">URL do servidor</label>
+    <input type="text" id="d2url" placeholder="rtmp://servidor/app" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <label for="d2key">Chave do segundo destino</label>
+    <div class="row">
+      <input type="password" id="d2key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="N&atilde;o configurada">
+      <button type="button" class="sec" id="d2show">mostrar</button>
+      <button type="button" class="danger" id="d2clear">apagar</button>
+    </div>
+    <div class="small warnl">Dobra o uso de upload; recomendado s&oacute; com cabo.</div>
+    <div class="small hide" id="d2st"></div>
+    <div class="err hide" id="d2err"></div>
+  </div>
+</details>
+
+<details class="card" id="dtw">
+  <summary>Conta da Twitch</summary>
+  <div class="inner">
+    <label for="tcid" style="margin-top:0">Client ID</label>
+    <input type="text" id="tcid" maxlength="63" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Client ID do seu app">
+    <div class="small">Crie um app em dev.twitch.tv/console/apps (tipo de cliente: P&uacute;blico, URL de redirecionamento: http://localhost) e cole o Client ID aqui.</div>
+    <div id="twwait" class="hide">
+      <div class="code" id="twcode"></div>
+      <div class="small" style="text-align:center"><a id="twlink" href="#" target="_blank" rel="noopener">Abra e digite o c&oacute;digo</a></div>
+    </div>
+    <div id="twok" class="small hide" style="color:var(--ok);font-size:.95rem"></div>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="btw">Conectar</button>
+      <button type="button" class="danger hide" id="btwoff">Desconectar</button>
+    </div>
+    <div class="msg" id="twact"></div>
+    <div class="small" id="twmsg"></div>
+    <label class="chk"><input type="checkbox" id="tauto"><span>Trocar a categoria da live para o jogo aberto</span></label>
+  </div>
+</details>
+
 <!-- controller shortcut removed in 1.0.0-rc2 (libScePad froze the payload); kept hidden so the script is unchanged -->
 <details class="card" id="dsc" hidden>
   <summary>Atalho no controle</summary>
@@ -169,12 +228,39 @@ a{color:#bf94ff}
 <div class="small" style="margin-top:0">As altera&ccedil;&otilde;es valem no pr&oacute;ximo in&iacute;cio da live.</div>
 </form>
 
+<details class="card" id="dsec">
+  <summary>Seguran&ccedil;a</summary>
+  <div class="inner">
+    <div class="small" id="pwst" style="margin-top:0"></div>
+    <label for="pw1">Senha do painel</label>
+    <input type="password" id="pw1" autocomplete="new-password" placeholder="Nova senha">
+    <input type="password" id="pw2" autocomplete="new-password" placeholder="Confirmar a senha" style="margin-top:8px">
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="bpw">Definir senha</button>
+      <button type="button" class="danger hide" id="bpwoff">Remover senha</button>
+    </div>
+    <button type="button" class="sec hide" id="blogout" style="margin-top:10px;width:100%">Sair</button>
+    <div class="msg" id="pwmsg"></div>
+  </div>
+</details>
+
+<details class="card" id="dmic">
+  <summary>Microfone (experimental)</summary>
+  <div class="inner">
+    <div class="small warnl" style="margin-top:0">Teste se o payload consegue abrir o microfone do controle. Em caso de falha o payload pode travar e o console precisar&aacute; ser reiniciado; nesse caso o teste fica bloqueado automaticamente.</div>
+    <button type="button" class="sec" id="bmic" style="margin-top:10px">Testar microfone</button>
+    <div class="msg" id="micact"></div>
+    <div class="small" id="micmsg"></div>
+  </div>
+</details>
+
 <footer>
   <a href="/api/log" target="_blank" rel="noopener">Ver log</a> &middot;
   <a href="/api/log/prev" target="_blank" rel="noopener">Log anterior</a> &middot;
   <button type="button" class="lnk q" id="bquit">Encerrar payload</button>
   <div class="msg" id="quitmsg"></div>
 </footer>
+</div>
 </main>
 
 <script>
@@ -195,12 +281,31 @@ a{color:#bf94ff}
   var base = 0, baseAt = 0;  // live seconds snapshot
   var hist = [];
 
+  var loginShown = false;
+  /* fetch -> JSON; on 401 + login:true shows the login card and never settles */
+  function api(path, init) {
+    return fetch(path, init).then(function (r) {
+      return r.json().then(function (j) {
+        if (r.status === 401 && j && j.login) { showLogin(); return new Promise(function () {}); }
+        return j;
+      });
+    });
+  }
   function post(path, body) {
-    return fetch(path, {
+    return api(path, {
       method: 'POST',
       headers: {'X-PTL': '1', 'Content-Type': 'application/x-www-form-urlencoded'},
       body: body || ''
-    }).then(function (r) { return r.json(); });
+    });
+  }
+  function showLogin() {
+    if (loginShown) return;
+    loginShown = true;
+    cur = null;
+    show($('app'), false);
+    show($('login'), true);
+    document.title = 'PS5 Twitch';
+    $('lpw').focus();
   }
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function hms(s) {
@@ -316,6 +421,10 @@ a{color:#bf94ff}
     updFs();
     $('as').checked = !!s.autostart;
     $('ag').checked = !!s.autostart_game;
+    $('d2').checked = !!s.dest2;
+    $('d2url').value = s.dest2_url || '';
+    $('tcid').value = s.twitch_client_id || '';
+    $('tauto').checked = !!s.twitch_auto;
     $('sc').checked = !!s.shortcut;
     mask = s.shortcut_mask >>> 0;
     var ms = s.shortcut_ms || 1000;
@@ -383,6 +492,42 @@ a{color:#bf94ff}
     $('key').placeholder = st.key_set ?
       'Configurada (' + st.key_hint + ') — deixe em branco para manter' : 'Não configurada';
     $('bclear').disabled = !st.key_set;
+    /* second destination */
+    var d2on = !!st.settings.dest2 || st.dest2_state !== 0;
+    var d2s = $('d2st');
+    show(d2s, d2on);
+    if (d2on) {
+      var b2 = BADGES[st.dest2_state] || BADGES[0];
+      d2s.textContent = 'Segundo destino: ' + b2[0] + (st.dest2_state === 3 ? ' · ' + mbps(st.dest2_sent_kbps) + ' Mbps' : '') +
+        ' · reconexões ' + st.dest2_reconnects;
+    }
+    $('d2err').textContent = st.dest2_error || '';
+    show($('d2err'), !!st.dest2_error && d2on);
+    $('d2key').placeholder = st.key2_set ?
+      'Configurada (' + st.key2_hint + ') — deixe em branco para manter' : 'Não configurada';
+    $('d2clear').disabled = !st.key2_set;
+    /* Twitch account */
+    var ts = st.twitch_state;
+    show($('twwait'), ts === 1);
+    $('twcode').textContent = st.twitch_user_code || '';
+    $('twlink').href = /^https:\/\//.test(st.twitch_verify_url || '') ? st.twitch_verify_url : '#';
+    show($('twok'), ts === 2);
+    $('twok').textContent = 'Conectado como ' + (st.twitch_login || '');
+    show($('btw'), ts !== 1 && ts !== 2);
+    show($('btwoff'), ts === 2);
+    $('twmsg').textContent = st.twitch_msg || '';
+    $('twmsg').style.color = ts === 3 ? '#ff8a80' : '';
+    /* security */
+    $('pwst').textContent = st.password_set ? 'O painel está protegido por senha.' : 'O painel está aberto (sem senha).';
+    $('bpw').textContent = st.password_set ? 'Alterar senha' : 'Definir senha';
+    show($('bpwoff'), !!st.password_set);
+    show($('blogout'), !!st.password_set);
+    /* microphone probe */
+    var streaming = st.state >= 1 && st.state <= 4;
+    $('bmic').disabled = streaming || st.mic_state === 1 || st.mic_state === 3;
+    var mm = st.mic_msg || (st.mic_state === 1 ? 'Testando...' : (st.mic_state === 3 ? 'Teste bloqueado após uma falha.' : ''));
+    $('micmsg').textContent = mm;
+    $('micmsg').style.color = st.mic_state === 3 ? '#ff8a80' : '';
     var ps = $('padst');
     if (st.pad_state === 1) { ps.textContent = 'Controle detectado — o atalho funciona dentro dos jogos'; ps.style.color = 'var(--ok)'; }
     else if (st.pad_state === 2) { ps.textContent = 'Atalho indisponível: ' + st.pad_msg; ps.style.color = 'var(--warn)'; }
@@ -407,9 +552,8 @@ a{color:#bf94ff}
   }
 
   function poll() {
-    if (stopped) return;
-    fetch('/api/status', {cache: 'no-store'}).then(function (r) { return r.json(); })
-      .then(render).catch(showOffline);
+    if (stopped || loginShown) return;
+    api('/api/status', {cache: 'no-store'}).then(render).catch(showOffline);
   }
 
   $('bmain').onclick = function () {
@@ -432,12 +576,12 @@ a{color:#bf94ff}
     mark();
   };
   $('sms').onchange = function () { mark(); updChips(); };
-  ['url', 'key', 'vk', 'ak', 'ad', 'fs', 'hw', 'as', 'ag', 'sc', 'rc', 'rdir', 'rsplit', 'rfree'].forEach(function (id) { $(id).oninput = mark; });
+  ['url', 'key', 'vk', 'ak', 'ad', 'fs', 'hw', 'as', 'ag', 'sc', 'rc', 'rdir', 'rsplit', 'rfree', 'd2', 'd2url', 'd2key', 'tcid', 'tauto'].forEach(function (id) { $(id).oninput = mark; });
   $('fs').onchange = updFs;
   $('bdisk').onclick = function () {
     var box = $('vols');
     box.textContent = 'Procurando...';
-    fetch('/api/storage', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (j) {
+    api('/api/storage', {cache: 'no-store'}).then(function (j) {
       box.textContent = '';
       if (!j.volumes || !j.volumes.length) { box.textContent = 'Nenhum disco encontrado.'; return; }
       j.volumes.forEach(function (v) {
@@ -463,6 +607,117 @@ a{color:#bf94ff}
   $('sc').onchange = function () {
     if ($('sc').checked && maskNames(mask).length < 2) { mask = DEF_MASK; $('sms').value = '1000'; updChips(); }
     mark();
+  };
+  $('bsrv').onclick = function () {
+    var box = $('ingl');
+    box.textContent = 'Testando servidores...';
+    $('bsrv').disabled = true;
+    api('/api/ingests', {cache: 'no-store'}).then(function (j) {
+      box.textContent = '';
+      var l = (j.ingests || []).slice().sort(function (a, b) {
+        if ((a.rtt_ms < 0) !== (b.rtt_ms < 0)) return a.rtt_ms < 0 ? 1 : -1;
+        return a.rtt_ms - b.rtt_ms;
+      });
+      if (!l.length) { box.textContent = 'Nenhum servidor encontrado.'; return; }
+      l.forEach(function (v) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sec ing';
+        var ok = v.rtt_ms >= 0;
+        b.textContent = v.name + ' — ' + (ok ? v.rtt_ms + ' ms' : 'sem resposta');
+        b.disabled = !ok;
+        b.onclick = function () {
+          $('server').value = 'custom';
+          show($('url'), true);
+          $('url').value = v.url;
+          mark();
+        };
+        box.appendChild(b);
+      });
+    }).catch(function () { box.textContent = 'Sem conexão com o PS5.'; })
+      .then(function () { $('bsrv').disabled = false; });
+  };
+  $('d2show').onclick = function () {
+    var k = $('d2key'), s = k.type === 'password';
+    k.type = s ? 'text' : 'password';
+    $('d2show').textContent = s ? 'ocultar' : 'mostrar';
+  };
+  $('d2clear').onclick = function () {
+    if (!confirm('Apagar a chave do segundo destino guardada no PS5?')) return;
+    post('/api/key2', 'key=').then(function (j) {
+      setMsg($('savemsg'), j.ok ? 'Chave do segundo destino apagada.' : (j.error || 'Falha ao apagar.'), !!j.ok);
+      $('d2key').value = '';
+      poll();
+    }).catch(function () { setMsg($('savemsg'), 'Sem conexão com o PS5.', false); });
+  };
+  $('btw').onclick = function () {
+    var id = $('tcid').value.trim();
+    if (!id) { setMsg($('twact'), 'Informe o Client ID.', false); return; }
+    setMsg($('twact'), '');
+    $('btw').disabled = true;
+    var pre = (cur && cur.settings.twitch_client_id === id) ? Promise.resolve({ok: true}) :
+      post('/api/settings', 'twitch_client_id=' + encodeURIComponent(id));
+    pre.then(function (j) {
+      if (!j.ok) { setMsg($('twact'), j.error || 'Não foi possível salvar o Client ID.', false); return; }
+      return post('/api/twitch/connect').then(function (j2) {
+        if (!j2.ok) setMsg($('twact'), j2.error || 'Falha ao conectar.', false);
+        poll();
+      });
+    }).catch(function () { setMsg($('twact'), 'Sem conexão com o PS5.', false); })
+      .then(function () { $('btw').disabled = false; });
+  };
+  $('btwoff').onclick = function () {
+    if (!confirm('Desconectar a conta da Twitch?')) return;
+    post('/api/twitch/disconnect').then(function (j) {
+      setMsg($('twact'), j.ok ? '' : (j.error || 'Falha ao desconectar.'), false);
+      poll();
+    }).catch(function () { setMsg($('twact'), 'Sem conexão com o PS5.', false); });
+  };
+  function setPassword(pw, okText) {
+    post('/api/password', 'password=' + encodeURIComponent(pw)).then(function (j) {
+      if (j.ok) { $('pw1').value = ''; $('pw2').value = ''; }
+      setMsg($('pwmsg'), j.ok ? okText : (j.error || 'Falha ao salvar a senha.'), !!j.ok);
+      poll();
+    }).catch(function () { setMsg($('pwmsg'), 'Sem conexão com o PS5.', false); });
+  }
+  $('bpw').onclick = function () {
+    var a = $('pw1').value;
+    if (!a) { setMsg($('pwmsg'), 'Digite a nova senha.', false); return; }
+    if (a !== $('pw2').value) { setMsg($('pwmsg'), 'As senhas não conferem.', false); return; }
+    setPassword(a, 'Senha definida.');
+  };
+  $('bpwoff').onclick = function () {
+    if (!confirm('Remover a senha? Qualquer pessoa na sua rede poderá usar o painel.')) return;
+    setPassword('', 'Senha removida.');
+  };
+  $('blogout').onclick = function () {
+    post('/api/logout').then(function () { showLogin(); })
+      .catch(function () { setMsg($('pwmsg'), 'Sem conexão com o PS5.', false); });
+  };
+  $('lform').onsubmit = function (ev) {
+    ev.preventDefault();
+    $('blogin').disabled = true;
+    setMsg($('lmsg'), '');
+    post('/api/login', 'password=' + encodeURIComponent($('lpw').value)).then(function (j) {
+      if (j.ok) {
+        $('lpw').value = '';
+        loginShown = false;
+        show($('login'), false);
+        show($('app'), true);
+        populated = false;
+        poll();
+      } else setMsg($('lmsg'), j.error || 'Senha incorreta.', false);
+    }).catch(function () { setMsg($('lmsg'), 'Sem conexão com o PS5.', false); })
+      .then(function () { $('blogin').disabled = false; });
+  };
+  $('bmic').onclick = function () {
+    if (!confirm('O payload pode travar durante o teste e o console precisar ser reiniciado. Continuar?')) return;
+    setMsg($('micact'), '');
+    $('bmic').disabled = true;
+    post('/api/mic_probe').then(function (j) {
+      if (!j.ok) setMsg($('micact'), j.error || 'Falha ao iniciar o teste.', false);
+      poll();
+    }).catch(function () { setMsg($('micact'), 'Sem conexão com o PS5.', false); });
   };
   $('bshow').onclick = function () {
     var k = $('key'), s = k.type === 'password';
@@ -500,18 +755,31 @@ a{color:#bf94ff}
     p.set('record_min_free_mb', $('rfree').value);
     p.set('autostart', $('as').checked ? '1' : '0');
     p.set('autostart_game', $('ag').checked ? '1' : '0');
+    p.set('dest2', $('d2').checked ? '1' : '0');
+    p.set('dest2_url', $('d2url').value.trim());
+    p.set('twitch_auto', $('tauto').checked ? '1' : '0');
+    p.set('twitch_client_id', $('tcid').value.trim());
     p.set('shortcut', '0');
     p.set('shortcut_mask', String(mask >>> 0));
     p.set('shortcut_ms', $('sms').value);
     $('bsave').disabled = true;
     post('/api/settings', p.toString()).then(function (j) {
-      if (j.ok) {
-        $('key').value = '';
-        setMsg($('savemsg'), 'Configurações salvas.', true);
+      if (!j.ok) { setMsg($('savemsg'), j.error || 'Não foi possível salvar.', false); return; }
+      $('key').value = '';
+      var k2 = $('d2key').value;
+      var fin = function (msg, ok) {
+        setMsg($('savemsg'), msg, ok);
         populated = false; // refill from the stored values on the next poll
-      } else setMsg($('savemsg'), j.error || 'Não foi possível salvar.', false);
-      poll();
-    }).catch(function () {
+      };
+      if (!k2) { fin('Configurações salvas.', true); return; }
+      var p2 = new URLSearchParams();
+      p2.set('key', k2);
+      return post('/api/key2', p2.toString()).then(function (j2) {
+        $('d2key').value = '';
+        if (j2.ok) fin('Configurações salvas.', true);
+        else fin(j2.error || 'Configurações salvas, mas a chave do segundo destino falhou.', false);
+      });
+    }).then(function () { poll(); }).catch(function () {
       setMsg($('savemsg'), 'Sem conexão com o PS5.', false);
     }).then(function () { $('bsave').disabled = false; });
   };
