@@ -10,7 +10,8 @@
 #include <unistd.h>
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static ptl_settings_t g_set = {"rtmps://ingest.global-contribute.live-video.net/app", "720p30", 3000, 128, 0, 0};
+static ptl_settings_t g_set = {"rtmps://ingest.global-contribute.live-video.net/app", "720p30", 3000, 128, 0, 0, 0, 1, 0, 0, 1000};
+static volatile int g_quit;
 static char g_key[512];
 static int g_state = PTL_IDLE;
 static char g_log[64];
@@ -34,7 +35,15 @@ void ctl_get_status(ptl_status_t *o) {
         o->tls = 1;
         o->tls_verified = 1;
         o->queue_ms = 12;
+        o->target_kbps = g_set.video_kbps;
+        o->game_running = 1;
+        snprintf(o->game_id, sizeof(o->game_id), "PPSA01234");
+        snprintf(o->game_title, sizeof(o->game_title), "Astro \"Bot\" \xc3\xa7");
     }
+    o->adaptations = 2;
+    o->capture_restarts = 1;
+    o->pad_state = g_set.shortcut ? 1 : 0;
+    if (g_set.shortcut) snprintf(o->pad_msg, sizeof(o->pad_msg), "teste \"pad\"");
     o->key_set = g_key[0] != 0;
     fill_hint(o->key_hint, sizeof(o->key_hint));
     o->settings = g_set;
@@ -99,4 +108,13 @@ const char *ctl_log_path(void) {
         close(fd);
     }
     return g_log;
+}
+
+int ctl_quit(void) {
+    g_quit = 1;
+    return 0;
+}
+
+int ctl_quit_requested(void) {
+    return g_quit;
 }

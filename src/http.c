@@ -31,6 +31,8 @@
 #define SEND_FLAGS 0
 #endif
 
+static int g_quit_after;
+
 static void wipe(void *p, size_t n) {
     volatile unsigned char *v = (volatile unsigned char *)p;
     while (n--) *v++ = 0;
@@ -151,7 +153,7 @@ static void send_status(int fd) {
     ptl_status_t st;
     memset(&st, 0, sizeof(st));
     ctl_get_status(&st);
-    char buf[4096];
+    char buf[8192];
     jb_t j = {buf, sizeof(buf), 0};
     buf[0] = 0;
     jb_fmt(&j, "{\"state\":%d,\"state_name\":", st.state);
@@ -167,13 +169,28 @@ static void send_status(int fd) {
     jb_fmt(&j, ",\"tls\":%s,\"tls_verified\":%s,\"key_set\":%s,\"key_hint\":", st.tls ? "true" : "false",
            st.tls_verified ? "true" : "false", st.key_set ? "true" : "false");
     jb_str(&j, st.key_hint);
+    jb_fmt(&j, ",\"target_kbps\":%u,\"adaptations\":%u,\"capture_restarts\":%u,\"game_running\":%s",
+           (unsigned)st.target_kbps, (unsigned)st.adaptations, (unsigned)st.capture_restarts,
+           st.game_running ? "true" : "false");
+    jb_raw(&j, ",\"game_id\":");
+    jb_str(&j, st.game_id);
+    jb_raw(&j, ",\"game_title\":");
+    jb_str(&j, st.game_title);
+    jb_fmt(&j, ",\"pad_state\":%d,\"pad_state_name\":", st.pad_state);
+    jb_str(&j, st.pad_state == 1 ? "active" : (st.pad_state == 2 ? "unavailable" : "off"));
+    jb_raw(&j, ",\"pad_msg\":");
+    jb_str(&j, st.pad_msg);
     jb_raw(&j, ",\"settings\":{\"url\":");
     jb_str(&j, st.settings.url);
     jb_raw(&j, ",\"preset\":");
     jb_str(&j, st.settings.preset);
-    jb_fmt(&j, ",\"video_kbps\":%u,\"audio_kbps\":%u,\"full_screen\":%s,\"autostart\":%s},\"version\":",
+    jb_fmt(&j, ",\"video_kbps\":%u,\"audio_kbps\":%u,\"full_screen\":%s,\"autostart\":%s",
            (unsigned)st.settings.video_kbps, (unsigned)st.settings.audio_kbps,
            st.settings.full_screen ? "true" : "false", st.settings.autostart ? "true" : "false");
+    jb_fmt(&j, ",\"autostart_game\":%s,\"adaptive\":%s,\"shortcut\":%s,\"shortcut_mask\":%u,\"shortcut_ms\":%u},\"version\":",
+           st.settings.autostart_game ? "true" : "false", st.settings.adaptive ? "true" : "false",
+           st.settings.shortcut ? "true" : "false", (unsigned)st.settings.shortcut_mask,
+           (unsigned)st.settings.shortcut_ms);
     jb_str(&j, st.version);
     jb_raw(&j, "}");
     respond(fd, 200, "application/json; charset=utf-8", buf, j.len);
@@ -287,11 +304,13 @@ static void route_settings(int fd, const char *body, size_t blen) {
     int bad = 0, rc;
     key[0] = 0;
 
-    int r = form_get(body, blen, "url", s.url, sizeof(s.url));
+    char nurl[sizeof(s.url)], npre[sizeof(s.preset)];
+    int r = form_get(body, blen, "url", nurl, sizeof(nurl));
     if (r < 0) bad = 1;
-    if (r == 0) { /* keep current */ }
-    r = form_get(body, blen, "preset", s.preset, sizeof(s.preset));
+    if (r == 1) memcpy(s.url, nurl, sizeof(s.url));
+    r = form_get(body, blen, "preset", npre, sizeof(npre));
     if (r < 0) bad = 1;
+    if (r == 1) memcpy(s.preset, npre, sizeof(s.preset));
     r = form_get(body, blen, "video_kbps", tmp, sizeof(tmp));
     if (r < 0 || (r == 1 && parse_uint(tmp, &s.video_kbps) < 0)) bad = 1;
     r = form_get(body, blen, "audio_kbps", tmp, sizeof(tmp));
@@ -302,6 +321,19 @@ static void route_settings(int fd, const char *body, size_t blen) {
     r = form_get(body, blen, "autostart", tmp, sizeof(tmp));
     if (r < 0) bad = 1;
     if (r == 1) s.autostart = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    r = form_get(body, blen, "autostart_game", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.autostart_game = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    r = form_get(body, blen, "adaptive", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.adaptive = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    r = form_get(body, blen, "shortcut", tmp, sizeof(tmp));
+    if (r < 0) bad = 1;
+    if (r == 1) s.shortcut = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'o') ? 1 : 0;
+    r = form_get(body, blen, "shortcut_mask", tmp, sizeof(tmp));
+    if (r < 0 || (r == 1 && parse_uint(tmp, &s.shortcut_mask) < 0)) bad = 1;
+    r = form_get(body, blen, "shortcut_ms", tmp, sizeof(tmp));
+    if (r < 0 || (r == 1 && parse_uint(tmp, &s.shortcut_ms) < 0)) bad = 1;
     r = form_get(body, blen, "key", key, sizeof(key));
     if (r < 0) bad = 1;
 
@@ -455,6 +487,10 @@ static void handle(int fd) {
         int rc = ctl_start(err, sizeof(err));
         plog("[http] start rc=%d", rc);
         send_result(fd, rc, err);
+    } else if (strcmp(path, "/api/quit") == 0) {
+        plog("[http] quit requested");
+        send_result(fd, 0, "");
+        g_quit_after = 1; /* ctl_quit() runs after the reply is sent and the socket closed */
     } else if (strcmp(path, "/api/stop") == 0) {
         int rc = ctl_stop();
         plog("[http] stop rc=%d", rc);
@@ -520,6 +556,10 @@ int http_loop(int ls, volatile int *stop) {
 #endif
         handle(fd);
         drain_close(fd);
+        if (g_quit_after) {
+            g_quit_after = 0;
+            ctl_quit();
+        }
     }
     (void)one;
     close(ls);

@@ -60,6 +60,27 @@ j = json.loads(b.decode())
 check("invalid url -> ok:false + error", c == 200 and j["ok"] is False and "URL" in j["error"])
 c, b, _ = req("/api/settings", "POST", b"url=%zz&key=", PTL)
 check("malformed percent -> 400", c == 400)
+for k, t in (("target_kbps", int), ("adaptations", int), ("capture_restarts", int), ("pad_state", int),
+             ("pad_state_name", str), ("pad_msg", str), ("game_running", bool), ("game_id", str), ("game_title", str)):
+    check("status." + k + " type", type(st[k]) is t)
+for k, t in (("autostart_game", bool), ("adaptive", bool), ("shortcut", bool),
+             ("shortcut_mask", int), ("shortcut_ms", int)):
+    check("settings." + k + " type", type(st["settings"][k]) is t)
+check("pad off by default", st["pad_state_name"] == "off" and st["game_running"] is False)
+
+MASK = 0x800 | 0x200 | 0x10
+body = urllib.parse.urlencode({"url": "rtmps://example.com/app", "key": "", "adaptive": 0, "autostart_game": 1,
+                               "shortcut": 1, "shortcut_mask": MASK, "shortcut_ms": 1500}).encode()
+c, b, _ = req("/api/settings", "POST", body, PTL)
+st = status()
+check("new settings round-trip", c == 200 and st["settings"]["shortcut_mask"] == MASK
+      and st["settings"]["shortcut_ms"] == 1500 and st["settings"]["adaptive"] is False
+      and st["settings"]["autostart_game"] is True and st["settings"]["shortcut"] is True)
+check("old settings kept when fields omitted", st["settings"]["preset"] == "720p60" and st["settings"]["audio_kbps"] == 160)
+check("pad active + escaped msg", st["pad_state_name"] == "active" and st["pad_msg"] == 'teste "pad"')
+c, b, _ = req("/api/settings", "POST", b"shortcut_mask=abc", PTL)
+check("bad shortcut_mask -> 400", c == 400)
+
 
 key = "live_123+ab%41&c d=e/\u00e7 z9k2"
 body = ("url=rtmps%3A%2F%2Fexample.com%2Fapp&key=" + urllib.parse.quote_plus(key)).encode()
@@ -75,6 +96,8 @@ check("key never in GET responses", all(key.encode() not in r and b"live_123" no
 c, b, _ = req("/api/start", "POST", b"", PTL)
 check("start ok", c == 200 and json.loads(b.decode())["ok"] is True)
 check("state live", status()["state_name"] == "live")
+lst = status()
+check("live game fields", lst["game_running"] is True and lst["game_id"] == "PPSA01234" and lst["game_title"] == "Astro \"Bot\" \u00e7" and lst["target_kbps"] > 0)
 c, b, _ = req("/api/start", "POST", b"", PTL)
 check("second start -> ok:false", json.loads(b.decode())["ok"] is False)
 c, b, _ = req("/api/stop", "POST", b"", PTL)
@@ -111,7 +134,15 @@ check("oversized body -> 413", raw(big).startswith(b"HTTP/1.1 413"))
 check("oversized headers -> 413", raw(b"GET / HTTP/1.1\r\nX: " + b"a" * 20000).startswith(b"HTTP/1.1 413"))
 check("lowercase header accepted", raw(b"POST /api/stop HTTP/1.1\r\nx-ptl: 1\r\nContent-Length: 0\r\n\r\n").startswith(b"HTTP/1.1 200"))
 
+c, b, _ = req("/api/quit", "POST", b"", {})
+check("quit without X-PTL -> 403", c == 403)
+c, b, _ = req("/api/quit", "POST", b"", PTL)
+check("quit with X-PTL -> ok:true", c == 200 and json.loads(b.decode()) == {"ok": True})
+
 print("%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)
 PY
+for i in $(seq 1 40); do kill -0 $PID 2>/dev/null || break; sleep 0.05; done
+if kill -0 $PID 2>/dev/null; then echo "FAIL server did not exit after quit"; exit 1; fi
+echo "PASS server exited after quit"
 echo "test_http: OK"
