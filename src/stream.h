@@ -13,6 +13,7 @@ typedef struct stream_cfg {
     uint32_t full_screen;
     uint32_t seconds;       /* 0 = until stopped */
     uint32_t dump_flv_s;    /* >0: also write the first N seconds sent to dump.flv */
+    uint32_t adaptive;      /* lower/raise the encoder bitrate with the network */
     const char *dump_path;
 } stream_cfg_t;
 
@@ -24,6 +25,9 @@ typedef struct stream_stats {
     uint32_t video_kbps, sent_kbps, fps, queue_ms; /* last second */
     int audio_mode;             /* 0 none, 1 AAC, 2 silence */
     uint64_t reconnects, overloads, dropped;
+    uint32_t target_kbps;       /* encoder bitrate in use */
+    uint32_t adaptations;       /* adaptive bitrate changes */
+    uint32_t capture_restarts;  /* captures reopened */
     char last_error[160];       /* last connection error, cleared when live */
 } stream_stats_t;
 

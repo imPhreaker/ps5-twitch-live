@@ -504,9 +504,9 @@ static int wait_flag_ms(atomic_int *f, int ms) {
 }
 
 /* Runs on the stream_run thread while g_cap_lost is set (game start/exit, source change). */
-static void reopen_capture(const avcap_cfg_t *ac) {
+static void reopen_capture(const avcap_cfg_t *ac, const char *why) {
     unsigned long long n = atomic_fetch_add(&st_cap_restarts, 1) + 1;
-    plog("[stream] capture lost: reopening (#%llu)\n", n);
+    plog("[stream] %s: reopening the capture (#%llu)\n", why, n);
     int vp = wait_flag_ms(&g_video_parked, 1000);
     int ap = wait_flag_ms(&g_audio_parked, 2000);
     avcap_t *old = atomic_exchange(&g_cap, NULL);
@@ -521,9 +521,11 @@ static void reopen_capture(const avcap_cfg_t *ac) {
         if (c) break;
         if (attempt == 1) set_phase(atomic_load(&st_connected) ? STREAM_LIVE : STREAM_CONNECTING,
                                     "captura de video indisponivel, tentando reabrir");
-        if (attempt <= 3 || attempt % 15 == 0)
-            plog("[stream] reopen attempt %u failed, retrying in 2 s\n", attempt);
-        for (int i = 0; i < 8 && !stopping(); i++) usleep(250000);
+        /* the capture usually comes back within a second after a game switch */
+        int wait_steps = attempt <= 8 ? 1 : 8; /* 250 ms, later 2 s */
+        if (attempt <= 3 || attempt == 9 || attempt % 30 == 0)
+            plog("[stream] reopen attempt %u failed, retrying in %d ms\n", attempt, wait_steps * 250);
+        for (int i = 0; i < wait_steps && !stopping(); i++) usleep(250000);
     }
     if (!c) return; /* stopping */
     atomic_store(&g_cap, c);
@@ -536,8 +538,10 @@ static void reopen_capture(const avcap_cfg_t *ac) {
     pthread_mutex_lock(&g_stats_m);
     g_stats.last_error[0] = '\0';
     pthread_mutex_unlock(&g_stats_m);
-    plog("[stream] capture reopened (#%llu)\n", n);
-    notify("ps5-twitch-live: captura reiniciada");
+    pthread_mutex_lock(&g_stats_m);
+    g_stats.capture_restarts = (uint32_t)n;
+    pthread_mutex_unlock(&g_stats_m);
+    plog("[stream] capture reopened (#%llu) at %u kbps\n", n, ac->bitrate / 1000u);
 }
 
 /* ---- run --------------------------------------------------------------------- */
@@ -580,6 +584,18 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
         atomic_store(&g_quit, 1);
     }
 
+    /* adaptive bitrate */
+    const uint32_t max_kbps = cfg->video_kbps;
+    uint32_t min_kbps = max_kbps / 3;
+    if (min_kbps < 1500) min_kbps = max_kbps < 1500 ? max_kbps : 1500;
+    uint32_t cur_kbps = max_kbps, adaptations = 0, high_queue_s = 0;
+    /* the first reduction may happen right away; later ones wait 20 s for the last one to show */
+    uint64_t last_change = mono_us() - 20000000ULL, calm_since = mono_us();
+    unsigned long long last_overloads = 0;
+    pthread_mutex_lock(&g_stats_m);
+    g_stats.target_kbps = cur_kbps;
+    pthread_mutex_unlock(&g_stats_m);
+
     uint64_t t0 = mono_us(), last = t0, last_log = t0;
     unsigned long long pf = 0, pb = 0, pa = 0, ps = 0, psb = 0;
     unsigned long long lf = 0, lb = 0, la = 0, ls = 0, lsb = 0;
@@ -603,7 +619,7 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
             }
         }
         if (atomic_load(&g_cap_lost)) {
-            reopen_capture(&ac);
+            reopen_capture(&ac, "capture lost");
             continue;
         }
         unsigned long long f = atomic_load(&st_v_frames), b = atomic_load(&st_v_bytes);
@@ -629,6 +645,44 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
             pthread_mutex_unlock(&g_stats_m);
             pf = f; pb = b; pa = a; ps = s_; psb = sb;
             last = now;
+
+            if (cfg->adaptive && atomic_load(&st_connected)) {
+                unsigned long long ov = atomic_load(&st_congestion);
+                high_queue_s = qms > 1500 ? high_queue_s + 1 : 0;
+                if (qms > 300) calm_since = now;
+                uint32_t next = cur_kbps;
+                const char *why = NULL;
+                if ((high_queue_s >= 3 || ov > last_overloads) && now - last_change > 20000000ULL &&
+                    cur_kbps > min_kbps) {
+                    next = cur_kbps * 3 / 4 / 100 * 100;
+                    if (next < min_kbps) next = min_kbps;
+                    why = ov > last_overloads ? "network overload" : "send queue growing";
+                } else if (cur_kbps < max_kbps && now - calm_since > 120000000ULL &&
+                           now - last_change > 120000000ULL) {
+                    next = cur_kbps * 115 / 100 / 100 * 100;
+                    if (next > max_kbps) next = max_kbps;
+                    why = "network stable";
+                }
+                last_overloads = ov;
+                if (why && next != cur_kbps) {
+                    plog("[stream] adaptive bitrate: %u -> %u kbps (%s, queue %lld ms)\n", cur_kbps, next, why,
+                         (long long)qms);
+                    if (next < cur_kbps) notify("ps5-twitch-live: rede lenta, bitrate %u.%u Mbps", next / 1000, next % 1000 / 100);
+                    cur_kbps = next;
+                    adaptations++;
+                    last_change = now;
+                    calm_since = now;
+                    high_queue_s = 0;
+                    ac.bitrate = cur_kbps * 1000u;
+                    pthread_mutex_lock(&g_stats_m);
+                    g_stats.target_kbps = cur_kbps;
+                    g_stats.adaptations = adaptations;
+                    pthread_mutex_unlock(&g_stats_m);
+                    atomic_store(&g_cap_lost, 1); /* the encoder bitrate is set when the capture opens */
+                    reopen_capture(&ac, "bitrate change");
+                    continue;
+                }
+            }
         }
         if (now - last_log >= 5000000ULL) {
             double dt = (double)(now - last_log) / 1e6;

@@ -17,6 +17,7 @@ int main(int argc, char **argv) {
     c.video_kbps = 3000; c.audio_kbps = 128;
     c.seconds = (uint32_t)atoi(argv[3]);
     if (argc > 4) { c.dump_flv_s = 20; c.dump_path = argv[4]; }
+    c.adaptive = getenv("PTL_ADAPTIVE") ? 1 : 0;
     volatile int stop = 0;
     return stream_run(&c, &stop) == 0 ? 0 : 1;
 }
