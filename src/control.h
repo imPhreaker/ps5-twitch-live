@@ -16,7 +16,8 @@ typedef struct ptl_settings {
     uint32_t autostart;     /* 0/1: start streaming when the payload loads */
     uint32_t autostart_game;/* 0/1: start streaming when a game starts (if idle) */
     uint32_t adaptive;      /* 0/1: lower the bitrate on its own when the network can't keep up */
-    uint32_t shortcut;      /* 0/1: controller shortcut toggles the stream */
+    uint32_t shortcut;      /* always 0: the controller shortcut was removed (libScePad froze the
+                             * payload in scePadInit); kept for settings/API compatibility */
     uint32_t shortcut_mask; /* PTL_BTN_* bits that must be held together (>= 2 buttons) */
     uint32_t shortcut_ms;   /* hold time: 300..3000 ms */
 } ptl_settings_t;
@@ -103,13 +104,7 @@ int ctl_init(const char *data_dir, const char *log_path, const char *legacy_ini)
 int ctl_autostart_enabled(void);
 /* Set by ctl_quit(); main() watches it. */
 int ctl_quit_requested(void);
-/* Toggles the stream (controller shortcut). */
-void ctl_toggle(void);
 /* Game detection + autostart when a game opens; call every ~2 s. */
 void ctl_tick(void);
-/* Pushes the saved shortcut settings to the pad thread. */
-void ctl_apply_pad_settings(void);
-/* Turns the shortcut off and saves it, with a reason shown in the panel. */
-void ctl_disable_shortcut(const char *reason);
 
 #endif

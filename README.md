@@ -9,7 +9,6 @@ um painel web no celular ou no PC.
   (CBR, keyframe a cada 2 s, AAC-LC até 160 kbps).
 - Continua no ar ao abrir ou fechar jogos; reconecta sozinho se a rede cair.
 - **Bitrate adaptativo** para Wi-Fi: reduz quando a rede não aguenta, volta quando estabiliza.
-- **Atalho no controle** (configurável) para iniciar e parar a live dentro do jogo.
 - Chave da transmissão guardada criptografada e presa ao console.
 
 ## Instalação
@@ -35,7 +34,6 @@ as configurações. O processo aparece como `twitchjb.elf` nas listas de process
 | Incluir menus do sistema | Transmite a tela inteira (Home, menus). Desligado: só a camada do jogo. |
 | Iniciar ao carregar o payload | Começa a live assim que o payload é enviado. |
 | Iniciar quando um jogo abrir | Começa a live quando um jogo é aberto (se estiver parada). |
-| Atalho no controle | Escolha a combinação (ex.: **R1 + R2 + ↑**) e o tempo segurando; dispara dentro do jogo e alterna iniciar/parar. |
 
 Sem nenhum jogo aberto, a live segue com áudio em silêncio. A troca de jogo causa um corte
 de 1–2 s no vídeo.
@@ -48,11 +46,12 @@ Para testar na rede local: [docs/mediamtx.md](docs/mediamtx.md).
 
 ## Solução de problemas
 
+- **Processo `twitchjb.elf` que não fecha**: algum payload ficou preso numa chamada do sistema;
+  só reiniciar o console resolve. Envie o payload de novo depois.
 - **"falha ao abrir a captura de vídeo"**: outra transmissão está usando a captura (Go Live do
   ps5-discord-ng, Share Play, Remote Play) ou ela ficou presa. Encerre a outra e, se persistir,
   reinicie o console.
 - **Live travando ou "rede lenta"**: use cabo ou 720p60, deixe o bitrate adaptativo ligado.
-- **Atalho indisponível**: o painel mostra o motivo; o log (`Ver log`) tem os detalhes.
 - **Logs**: no painel, "Ver log" e "Log anterior" (a execução anterior, útil depois de uma
   queda), ou por FTP em `/data/ps5-twitch-live/ps5-twitch-live.log` e `.log.prev`.
   A chave nunca aparece no log.

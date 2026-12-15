@@ -10,7 +10,6 @@
 #include "control.h"
 #include "http.h"
 #include "log.h"
-#include "pad.h"
 #include "rtmp.h"
 #include "tls.h"
 #include "version.h"
@@ -40,7 +39,7 @@
 #define PROC_NAME  "twitchjb.elf"
 #define PID_PATH   DATA_DIR "/pid"
 #define STOP_PATH  DATA_DIR "/stop"
-#define PAD_GUARD  DATA_DIR "/pad_opening"
+#define PAD_GUARD  DATA_DIR "/pad_opening"   /* left by 1.0.0-rc1; removed on start */
 
 static volatile int g_stop;
 
@@ -236,13 +235,7 @@ int main(void) {
         notify("ps5-twitch-live: portas %d-%d ocupadas, painel indisponivel", HTTP_PORT_FIRST, HTTP_PORT_LAST);
     }
 
-    if (pad_guard_tripped(PAD_GUARD)) {
-        plog("[main] the previous run hung while opening the controller (pad_opening left behind)\n");
-        ctl_disable_shortcut("o sistema travou ao abrir o controle; atalho desativado");
-        notify("ps5-twitch-live: atalho desativado (o controle travou o payload)");
-    }
-    pad_start(ctl_toggle, PAD_GUARD);
-    ctl_apply_pad_settings();
+    unlink(PAD_GUARD);
 
     if (ctl_autostart_enabled()) {
         plog("[main] autostart\n");
@@ -257,7 +250,6 @@ int main(void) {
 
     plog("[main] shutting down\n");
     ctl_stop();
-    pad_stop();
     if (http_ok) pthread_join(ht, NULL);
 
     FILE *f = fopen(PID_PATH, "rb");

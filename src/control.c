@@ -3,7 +3,6 @@
 
 #include "game.h"
 #include "log.h"
-#include "pad.h"
 #include "stream.h"
 #include "tls.h"
 #include "vault.h"
@@ -93,7 +92,7 @@ static int validate(const ptl_settings_t *s, char *err, size_t cap) {
     if (!preset_ok(s->preset)) { snprintf(err, cap, "qualidade invalida"); return -1; }
     if (s->video_kbps < 500 || s->video_kbps > 8000) { snprintf(err, cap, "bitrate de video deve ficar entre 500 e 8000 kbps"); return -1; }
     if (s->audio_kbps < 64 || s->audio_kbps > 160) { snprintf(err, cap, "bitrate de audio deve ficar entre 64 e 160 kbps"); return -1; }
-    if (s->shortcut) {
+    if (0) { /* shortcut removed */
         uint32_t m = s->shortcut_mask & PTL_BTN_ALL;
         int bits = 0;
         for (uint32_t b = m; b; b &= b - 1) bits++;
@@ -112,6 +111,7 @@ int ctl_init(const char *data_dir, const char *log_path, const char *legacy_ini)
     pthread_mutex_lock(&g_m);
     defaults(&g_set);
     parse_ini(g_settings_path, &g_set, NULL, 0);
+    g_set.shortcut = 0; /* removed in 1.0.0-rc2: loading libScePad froze the whole payload */
     int rc = vault_load_key(g_vault_path, g_key, sizeof(g_key));
     if (rc == 0) plog("[main] stream key loaded from vault (%zu chars)\n", strlen(g_key));
     else if (rc == -1) plog("[main] no stream key saved yet\n");
@@ -239,6 +239,7 @@ int ctl_save(const ptl_settings_t *s, const char *new_key, char *err, size_t cap
     }
     pthread_mutex_lock(&g_m);
     ptl_settings_t n = *s;
+    n.shortcut = 0; /* removed in 1.0.0-rc2 */
     n.full_screen = n.full_screen ? 1 : 0;
     n.autostart = n.autostart ? 1 : 0;
     if (new_key && new_key[0]) {
@@ -256,7 +257,6 @@ int ctl_save(const ptl_settings_t *s, const char *new_key, char *err, size_t cap
         return -1;
     }
     g_set = n;
-    pad_configure((int)n.shortcut, n.shortcut_mask, n.shortcut_ms);
     plog("[main] settings saved: url=%s preset=%s video=%u audio=%u full_screen=%u autostart=%u "
          "autostart_game=%u adaptive=%u shortcut=%u mask=%#x hold=%u\n",
          n.url, n.preset, n.video_kbps, n.audio_kbps, n.full_screen, n.autostart,
@@ -316,7 +316,7 @@ void ctl_get_status(ptl_status_t *o) {
     o->game_running = g_game_running;
     snprintf(o->game_id, sizeof(o->game_id), "%s", g_game_id);
     snprintf(o->game_title, sizeof(o->game_title), "%s", g_game_title);
-    o->pad_state = pad_status(o->pad_msg, sizeof(o->pad_msg));
+    o->pad_state = 0; /* controller shortcut removed: libScePad froze the payload */
     o->settings = g_set;
     snprintf(o->version, sizeof(o->version), "%s", PTL_VERSION_FULL);
     pthread_mutex_unlock(&g_m);
@@ -334,18 +334,6 @@ static int streaming_now(void) {
     stream_stats_t st;
     stream_get_stats(&st);
     return st.phase != STREAM_IDLE;
-}
-
-/* Controller shortcut: toggle the stream (runs on the pad thread). */
-void ctl_toggle(void) {
-    if (streaming_now()) {
-        notify("ps5-twitch-live: encerrando a live...");
-        ctl_stop();
-    } else {
-        char err[160];
-        if (ctl_start(err, sizeof(err)) == 0) notify("ps5-twitch-live: iniciando a live...");
-        else notify("ps5-twitch-live: %s", err);
-    }
 }
 
 /* Called about every 2 s by main(): game detection and "start when a game opens". */
@@ -367,21 +355,4 @@ void ctl_tick(void) {
         if (ctl_start(err, sizeof(err)) == 0) notify("ps5-twitch-live: jogo aberto, iniciando a live");
         else plog("[main] autostart on game failed: %s\n", err);
     }
-}
-
-void ctl_apply_pad_settings(void) {
-    pthread_mutex_lock(&g_m);
-    ptl_settings_t s = g_set;
-    pthread_mutex_unlock(&g_m);
-    pad_configure((int)s.shortcut, s.shortcut_mask, s.shortcut_ms);
-}
-
-/* The previous run hung while opening the controller: turn the shortcut off for good. */
-void ctl_disable_shortcut(const char *reason) {
-    pthread_mutex_lock(&g_m);
-    g_set.shortcut = 0;
-    write_settings(&g_set);
-    pthread_mutex_unlock(&g_m);
-    pad_block(reason);
-    plog("[main] controller shortcut disabled: %s\n", reason);
 }

@@ -1,12 +1,23 @@
 # Changelog
 
+## 1.0.0-rc2 — 2026-12-15
+
+- **Removido o atalho no controle.** Abrir o controle pela biblioteca do sistema (`scePadInit`)
+  congelava o payload inteiro (live, painel e log) e deixava o processo impossível de encerrar
+  sem reiniciar o console. A live continua controlada pelo painel e pelo início automático ao
+  abrir um jogo.
+- A cópia anterior do payload é reconhecida por um marcador em memória (pids reaproveitados
+  depois de reiniciar não confundem mais) e a verificação tem prazo: uma cópia presa no sistema
+  não impede a nova de rodar.
+- Os 5 últimos logs são guardados (`.prev` até `.prev5`).
+
 ## 1.0.0-rc1 — 2026-12-15
 
 Primeira versão candidata.
 
 - Painel web redesenhado: status ao vivo com cronômetro, gráfico de bitrate, jogo em execução,
   botão único iniciar/parar, título da aba "● AO VIVO", encerrar o payload pelo painel.
-- Atalho no controle configurável (combinação de botões + tempo segurando) para iniciar/parar.
+- Atalho no controle (removido na rc2).
 - Iniciar a live automaticamente quando um jogo abrir.
 - Bitrate adaptativo: reduz com a rede congestionada e volta quando estabiliza.
 - Troca de jogo mais rápida (~1 s) e sem notificação a cada troca.

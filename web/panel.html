@@ -124,7 +124,8 @@ a{color:#bf94ff}
   </div>
 </details>
 
-<details class="card" id="dsc">
+<!-- controller shortcut removed in 1.0.0-rc2 (libScePad froze the payload); kept hidden so the script is unchanged -->
+<details class="card" id="dsc" hidden>
   <summary>Atalho no controle</summary>
   <div class="inner">
     <label class="chk" style="margin-top:0"><input type="checkbox" id="sc"><span>Ativar atalho para iniciar/parar a live</span></label>
@@ -418,7 +419,7 @@ a{color:#bf94ff}
     p.set('full_screen', $('fs').checked ? '1' : '0');
     p.set('autostart', $('as').checked ? '1' : '0');
     p.set('autostart_game', $('ag').checked ? '1' : '0');
-    p.set('shortcut', $('sc').checked ? '1' : '0');
+    p.set('shortcut', '0');
     p.set('shortcut_mask', String(mask >>> 0));
     p.set('shortcut_ms', $('sms').value);
     $('bsave').disabled = true;
