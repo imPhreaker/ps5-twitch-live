@@ -445,7 +445,10 @@ a{color:#bf94ff}
         b.type = 'button';
         b.className = 'sec';
         b.style.cssText = 'display:block;width:100%;text-align:left;margin-top:6px;font-size:.85rem';
-        b.textContent = v.path + ' · ' + v.fs + ' · livre ' + gb(v.free_mb) + ' de ' + gb(v.total_mb) + ' GB' +
+        var nm = v.path === '/data' ? 'SSD interno' : v.path === '/mnt/ext1' ? 'SSD M.2' :
+                 v.path === '/mnt/ext0' ? 'Armazenamento estendido USB' :
+                 v.path.indexOf('/mnt/usb') === 0 ? 'USB ' + (parseInt(v.path.slice(8), 10) + 1) : v.path;
+        b.textContent = nm + ' (' + v.path + ') · livre ' + gb(v.free_mb) + ' de ' + gb(v.total_mb) + ' GB' +
           (v.writable ? '' : ' · somente leitura');
         b.disabled = !v.writable;
         b.onclick = function () {

@@ -10,7 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __PROSPERO__
+#include <sys/param.h>
+#include <sys/mount.h>
+#else
 #include <sys/statvfs.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -53,10 +58,18 @@ static void set_error(const char *fmt, ...) {
     va_end(ap);
 }
 
+/* Free space in MB, or UINT64_MAX when unknown (never stop recording for an unknown value).
+ * The PS5 uses statfs (statvfs may report zeros there). */
 static uint64_t free_mb(const char *dir) {
+#ifdef __PROSPERO__
+    struct statfs v;
+    if (statfs(dir, &v) != 0 || !v.f_bsize || !v.f_blocks) return UINT64_MAX;
+    return (uint64_t)v.f_bavail * (uint64_t)v.f_bsize / (1024u * 1024u);
+#else
     struct statvfs v;
-    if (statvfs(dir, &v) != 0) return UINT64_MAX; /* unknown: do not stop for it */
+    if (statvfs(dir, &v) != 0 || !v.f_frsize || !v.f_blocks) return UINT64_MAX;
     return (uint64_t)v.f_bavail * (uint64_t)v.f_frsize / (1024u * 1024u);
+#endif
 }
 
 void recorder_push(uint8_t type, int key, uint32_t gen, int64_t ts_ms, const uint8_t *body, size_t len) {

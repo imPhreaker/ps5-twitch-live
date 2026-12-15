@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0-rc2 — 2026-12-15
+
+- Lista de discos mostra só destinos reais: SSD interno (`/data`), SSD M.2 (`/mnt/ext1`),
+  armazenamento estendido USB (`/mnt/ext0`) e USB (`/mnt/usb0` a `/mnt/usb7`), com nomes amigáveis.
+  Antes, dezenas de montagens internas do sistema ocupavam a lista e escondiam esses discos.
+- Espaço livre medido com `statfs` (o mesmo que a lista usa); um valor desconhecido não para mais a gravação.
+
 ## 1.1.0-rc1 — 2026-12-15
 
 - **Tela do sistema sem jogo:** no modo "só o jogo", a captura troca sozinha para a tela inteira

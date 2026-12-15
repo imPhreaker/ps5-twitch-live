@@ -419,28 +419,32 @@ void ctl_on_resume(uint64_t frozen_ms) {
 #include <sys/mount.h>
 #endif
 
+/* Recording destinations on the PS5: the internal SSD and the external storage mount points
+ * (M.2 extended storage /mnt/ext1, USB extended storage /mnt/ext0, USB drives /mnt/usb0..7).
+ * The payload also sees dozens of system sandbox mounts; those are never offered. */
+static const char *const STORAGE_PATHS[] = {
+    "/data", "/mnt/ext1", "/mnt/ext0", "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3",
+    "/mnt/usb4", "/mnt/usb5", "/mnt/usb6", "/mnt/usb7",
+};
+
 int ctl_list_storage(ptl_volume_t *out, int max) {
     int n = 0;
 #ifdef __PROSPERO__
-    struct statfs fs[64];
-    int cnt = getfsstat(fs, sizeof(fs), MNT_NOWAIT);
-    for (int i = 0; i < cnt && n < max; i++) {
-        const char *mp = fs[i].f_mntonname;
-        /* places a user can write videos to: /data, /user, /mnt/<external drives> */
-        if (strncmp(mp, "/mnt/", 5) && strcmp(mp, "/data") && strcmp(mp, "/user")) continue;
-        uint64_t total = (uint64_t)fs[i].f_blocks * fs[i].f_bsize / (1024u * 1024u);
-        if (total < 1024) continue; /* skip tiny system mounts */
+    for (size_t i = 0; i < sizeof(STORAGE_PATHS) / sizeof(STORAGE_PATHS[0]) && n < max; i++) {
+        struct statfs fs;
+        if (statfs(STORAGE_PATHS[i], &fs) != 0) continue;
+        /* a bare folder on the parent filesystem is not a mounted drive (except /data) */
+        if (strcmp(STORAGE_PATHS[i], "/data") && strcmp(fs.f_mntonname, STORAGE_PATHS[i])) continue;
+        uint64_t total = (uint64_t)fs.f_blocks * fs.f_bsize / (1024u * 1024u);
+        if (!total) continue;
         ptl_volume_t *v = &out[n++];
-        snprintf(v->path, sizeof(v->path), "%s", mp);
-        snprintf(v->fs, sizeof(v->fs), "%s", fs[i].f_fstypename);
+        snprintf(v->path, sizeof(v->path), "%s", STORAGE_PATHS[i]);
+        snprintf(v->fs, sizeof(v->fs), "%s", fs.f_fstypename);
         v->total_mb = total;
-        v->free_mb = (uint64_t)fs[i].f_bavail * fs[i].f_bsize / (1024u * 1024u);
-        v->writable = !(fs[i].f_flags & MNT_RDONLY);
+        v->free_mb = (uint64_t)fs.f_bavail * fs.f_bsize / (1024u * 1024u);
+        v->writable = !(fs.f_flags & MNT_RDONLY);
     }
-    for (int i = 0; i < n; i++) /* largest first */
-        for (int j = i + 1; j < n; j++)
-            if (out[j].total_mb > out[i].total_mb) { ptl_volume_t t = out[i]; out[i] = out[j]; out[j] = t; }
-    if (n == 0) plog("[main] storage: getfsstat -> %d, no usable volume\n", cnt);
+    plog("[main] storage: %d recording destination(s) found\n", n);
 #else
     (void)out; (void)max;
 #endif
