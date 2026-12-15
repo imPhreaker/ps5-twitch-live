@@ -25,6 +25,10 @@ uint64_t mono_us(void) {
 void log_open(const char *path) {
     pthread_mutex_lock(&g_mtx);
     if (g_fp) fclose(g_fp);
+    /* keep the previous run (it may hold the reason of a crash or a drop) */
+    char prev[270];
+    snprintf(prev, sizeof(prev), "%s.prev", path);
+    rename(path, prev);
     g_fp = fopen(path, "wb");
     snprintf(g_path, sizeof(g_path), "%s", path);
     g_written = 0;

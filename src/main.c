@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +78,37 @@ static int take_over_instance(void) {
     return 0;
 }
 
+/* ---- crash report ---------------------------------------------------------------
+ * Best effort: writes the signal, fault address and instruction pointer to the log so a
+ * crash can be located (rip - &main gives the offset inside our code). Not async-signal-
+ * safe in theory (plog takes a mutex), acceptable for a last message before exiting. */
+int main(void);
+
+static void crash_handler(int sig, siginfo_t *si, void *uc_) {
+    uintptr_t rip = 0;
+#if defined(__x86_64__)
+    ucontext_t *uc = uc_;
+    rip = (uintptr_t)uc->uc_mcontext.mc_rip;
+#else
+    (void)uc_;
+#endif
+    plog("[main] CRASH: signal %d at address %p, rip %p (main at %p, offset %#lx)\n", sig,
+         si ? si->si_addr : NULL, (void *)rip, (void *)&main, (unsigned long)(rip - (uintptr_t)&main));
+    log_close();
+    unlink(PID_PATH);
+    _exit(128 + sig);
+}
+
+static void install_crash_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+}
+
 static void *stop_watcher(void *arg) {
     (void)arg;
     while (!g_stop) {
@@ -105,6 +137,7 @@ static void *http_thread(void *arg) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    install_crash_handler();
     /* Same call elfldr makes to name payload processes (otherwise "payload.elf"). */
     thr_set_name(-1, PROC_NAME);
     mkdir(DATA_DIR, 0755);

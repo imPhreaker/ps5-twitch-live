@@ -317,8 +317,10 @@ static void route_settings(int fd, const char *body, size_t blen) {
     send_result(fd, rc, err);
 }
 
-static void route_log(int fd) {
+static void route_log(int fd, int prev) {
+    char pbuf[300];
     const char *path = ctl_log_path();
+    if (path && prev) { snprintf(pbuf, sizeof(pbuf), "%s.prev", path); path = pbuf; }
     FILE *f = path ? fopen(path, "rb") : NULL;
     if (!f) {
         respond_text(fd, 404, "log nao encontrado\n");
@@ -433,7 +435,9 @@ static void handle(int fd) {
         } else if (strcmp(path, "/api/status") == 0) {
             send_status(fd);
         } else if (strcmp(path, "/api/log") == 0) {
-            route_log(fd);
+            route_log(fd, 0);
+        } else if (strcmp(path, "/api/log/prev") == 0) {
+            route_log(fd, 1);
         } else {
             respond_text(fd, 404, "nao encontrado\n");
         }
