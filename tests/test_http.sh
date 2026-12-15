@@ -38,6 +38,8 @@ def status(): return json.loads(req("/api/status")[1].decode())
 responses = []
 c, b, h = req("/"); responses.append(b)
 check("GET / 200 contains PS5", c == 200 and b"PS5" in b)
+# a hidden invalid field (step/min mismatch) silently blocked "Salvar" in 1.1.0-rc2
+check("panel form has novalidate", b'<form id="form" autocomplete="off" novalidate>' in b)
 check("GET / content-type html", h.get("Content-Type", "").startswith("text/html"))
 check("security headers", h.get("Cache-Control") == "no-store" and h.get("X-Content-Type-Options") == "nosniff"
       and h.get("Connection") == "close" and not any(k.lower().startswith("access-control") for k in h))

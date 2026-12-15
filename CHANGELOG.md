@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0-rc3 — 2026-12-15
+
+- Corrigido: "Salvar" não fazia nada com a gravação ligada. O campo de espaço livre mínimo
+  (dentro de "Avançado", fechado) só aceitava múltiplos de 100 e o padrão é 2048, então o
+  navegador bloqueava o envio sem mostrar aviso. O formulário não usa mais essa validação
+  silenciosa (o payload valida e responde com a mensagem).
+
 ## 1.1.0-rc2 — 2026-12-15
 
 - Lista de discos mostra só destinos reais: SSD interno (`/data`), SSD M.2 (`/mnt/ext1`),

@@ -87,7 +87,7 @@ a{color:#bf94ff}
   <div class="msg" id="actmsg"></div>
 </section>
 
-<form id="form" autocomplete="off">
+<form id="form" autocomplete="off" novalidate>
 <details class="card" id="dtx">
   <summary>Transmiss&atilde;o</summary>
   <div class="inner">
@@ -115,7 +115,7 @@ a{color:#bf94ff}
 
     <div class="row">
       <div><label for="vk">Bitrate de v&iacute;deo (kbps)</label>
-      <input type="number" id="vk" min="500" max="8000" step="100" inputmode="numeric"></div>
+      <input type="number" id="vk" min="500" max="8000" step="1" inputmode="numeric"></div>
       <div><label for="ak">&Aacute;udio (kbps)</label>
       <select id="ak"><option value="96">96</option><option value="128">128</option><option value="160">160</option></select></div>
     </div>
@@ -140,9 +140,9 @@ a{color:#bf94ff}
     <details style="margin-top:10px">
       <summary style="padding:8px 0;font-weight:400;color:var(--dim);font-size:.85rem">Avan&ccedil;ado</summary>
       <label for="rsplit">Dividir arquivos a cada (MB)</label>
-      <input type="number" id="rsplit" min="500" max="3900" step="100" inputmode="numeric">
+      <input type="number" id="rsplit" min="500" max="3900" step="1" inputmode="numeric">
       <label for="rfree">Parar se o espa&ccedil;o livre ficar abaixo de (MB)</label>
-      <input type="number" id="rfree" min="500" max="100000" step="100" inputmode="numeric">
+      <input type="number" id="rfree" min="500" max="100000" step="1" inputmode="numeric">
     </details>
     <div class="small">Arquivos .flv &mdash; abrem no VLC; para MP4: ffmpeg -i arquivo.flv -c copy arquivo.mp4</div>
   </div>
