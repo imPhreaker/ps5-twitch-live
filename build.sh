@@ -28,6 +28,7 @@ case "${1:-payload}" in
         net bash tests/test_stream.sh
         wait
         net bash tests/test_recovery.sh
+        net bash tests/test_dest2.sh
         MSYS_NO_PATHCONV=1 docker run --rm --cap-add NET_ADMIN --network ptl-net -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_adaptive.sh
         # RTMPS: test CA + server certificate for "mediamtx-tls", MediaMTX with RTMPS on 1936
         docker volume create ptl-certs >/dev/null
@@ -46,6 +47,7 @@ case "${1:-payload}" in
         trap 'docker stop mediamtx mediamtx-tls >/dev/null 2>&1 || true' EXIT
         sleep 2
         MSYS_NO_PATHCONV=1 docker run --rm --network ptl-net -v ptl-certs:/certs:ro -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_tls.sh
-        MSYS_NO_PATHCONV=1 docker run --rm -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_http.sh ;;
+        MSYS_NO_PATHCONV=1 docker run --rm -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_http.sh
+        MSYS_NO_PATHCONV=1 docker run --rm -v "$SRC:/work" -w /work "$IMAGE" bash tests/test_twitch.sh ;;
     *) echo "usage: bash build.sh [payload|test|e2e]" >&2; exit 2 ;;
 esac

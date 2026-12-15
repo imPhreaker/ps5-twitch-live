@@ -11,6 +11,7 @@
 #include "http.h"
 #include "log.h"
 #include "rtmp.h"
+#include "stream.h"
 #include "tls.h"
 #include "version.h"
 
@@ -218,6 +219,7 @@ int main(void) {
     }
     rtmp_set_tls_opener(tls_open);
     ctl_init(DATA_DIR, LOG_PATH, INI_PATH);
+    stream_set_home_query(ctl_home_query);
 
     pthread_t ht, w;
     int port = 0, http_ok = 0;

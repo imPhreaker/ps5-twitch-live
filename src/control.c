@@ -2,6 +2,9 @@
 #include "control.h"
 
 #include "game.h"
+#include "ingest.h"
+#include "mic.h"
+#include "twitch.h"
 #include "log.h"
 #include "recorder.h"
 #include "stream.h"
@@ -19,6 +22,10 @@ static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
 static ptl_settings_t g_set;
 static char g_key[256];
 static char g_dir[200], g_settings_path[260], g_vault_path[260], g_log_path[260];
+static char g_vault2_path[260], g_pass_path[260], g_twitch_path[260];
+static char g_key2[256];
+static char g_pass[160]; /* "salt_hex:sha256_hex" of the panel password, "" = none */
+static char g_last_category[128];
 
 static pthread_t g_thr;
 static volatile int g_quit;
@@ -48,6 +55,7 @@ static void defaults(ptl_settings_t *s) {
     snprintf(s->record_dir, sizeof(s->record_dir), "/data/ps5-twitch-live/vods");
     s->record_split_mb = 3800;
     s->record_min_free_mb = 2048;
+    s->twitch_auto = 1;
 }
 
 /* key = value lines; unknown keys ignored. Values have no spaces. */
@@ -85,6 +93,10 @@ static void parse_ini(const char *path, ptl_settings_t *s, char *key_out, size_t
         else if (!strcmp(k, "record")) s->record = n ? 1 : 0;
         else if (!strcmp(k, "record_split_mb")) s->record_split_mb = (uint32_t)n;
         else if (!strcmp(k, "record_min_free_mb")) s->record_min_free_mb = (uint32_t)n;
+        else if (!strcmp(k, "dest2")) s->dest2 = n ? 1 : 0;
+        else if (!strcmp(k, "dest2_url")) snprintf(s->dest2_url, sizeof(s->dest2_url), "%s", v);
+        else if (!strcmp(k, "twitch_auto")) s->twitch_auto = n ? 1 : 0;
+        else if (!strcmp(k, "twitch_client_id")) snprintf(s->twitch_client_id, sizeof(s->twitch_client_id), "%s", v);
         else if (!strcmp(k, "key") && key_out) snprintf(key_out, key_cap, "%s", v);
     }
     fclose(f);
@@ -98,10 +110,12 @@ static int write_settings(const ptl_settings_t *s) {
     fprintf(f, "# ps5-twitch-live settings (the stream key is in vault.bin)\n"
                "url = %s\npreset = %s\nvideo_kbps = %u\naudio_kbps = %u\nfull_screen = %u\nautostart = %u\n"
                "autostart_game = %u\nadaptive = %u\nshortcut = %u\nshortcut_mask = %#x\nshortcut_ms = %u\n"
-               "home_when_idle = %u\nrecord = %u\nrecord_dir = %s\nrecord_split_mb = %u\nrecord_min_free_mb = %u\n",
+               "home_when_idle = %u\nrecord = %u\nrecord_dir = %s\nrecord_split_mb = %u\nrecord_min_free_mb = %u\n"
+               "dest2 = %u\ndest2_url = %s\ntwitch_auto = %u\ntwitch_client_id = %s\n",
             s->url, s->preset, s->video_kbps, s->audio_kbps, s->full_screen, s->autostart,
             s->autostart_game, s->adaptive, s->shortcut, s->shortcut_mask, s->shortcut_ms,
-            s->home_when_idle, s->record, s->record_dir, s->record_split_mb, s->record_min_free_mb);
+            s->home_when_idle, s->record, s->record_dir, s->record_split_mb, s->record_min_free_mb,
+            s->dest2, s->dest2_url[0] ? s->dest2_url : "", s->twitch_auto, s->twitch_client_id);
     int ok = fclose(f) == 0;
     if (!ok || rename(tmp, g_settings_path) != 0) { unlink(tmp); return -1; }
     return 0;
@@ -121,6 +135,15 @@ static int validate(const ptl_settings_t *s, char *err, size_t cap) {
         if (s->record_split_mb < 500 || s->record_split_mb > 3900) { snprintf(err, cap, "divisao dos arquivos entre 500 e 3900 MB"); return -1; }
         if (s->record_min_free_mb < 500 || s->record_min_free_mb > 100000) { snprintf(err, cap, "espaco livre minimo entre 500 e 100000 MB"); return -1; }
     }
+    if (s->dest2) {
+        rtmp_url_t u2;
+        if (rtmp_parse_url(s->dest2_url, &u2) != 0) { snprintf(err, cap, "URL do segundo destino invalida"); return -1; }
+    }
+    for (const char *c = s->twitch_client_id; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z'))) {
+            snprintf(err, cap, "Client ID da Twitch invalido (so letras e numeros)");
+            return -1;
+        }
     if (0) { /* shortcut removed */
         uint32_t m = s->shortcut_mask & PTL_BTN_ALL;
         int bits = 0;
@@ -136,11 +159,22 @@ int ctl_init(const char *data_dir, const char *log_path, const char *legacy_ini)
     snprintf(g_settings_path, sizeof(g_settings_path), "%s/settings.ini", data_dir);
     snprintf(g_vault_path, sizeof(g_vault_path), "%s/vault.bin", data_dir);
     snprintf(g_log_path, sizeof(g_log_path), "%s", log_path);
+    snprintf(g_vault2_path, sizeof(g_vault2_path), "%s/vault2.bin", data_dir);
+    snprintf(g_pass_path, sizeof(g_pass_path), "%s/panel_pass.bin", data_dir);
+    snprintf(g_twitch_path, sizeof(g_twitch_path), "%s/twitch.bin", data_dir);
 
     pthread_mutex_lock(&g_m);
     defaults(&g_set);
     parse_ini(g_settings_path, &g_set, NULL, 0);
     g_set.shortcut = 0; /* removed in 1.0.0-rc2: loading libScePad froze the whole payload */
+    if (vault_load_key(g_vault2_path, g_key2, sizeof(g_key2)) == 0)
+        plog("[main] second destination key loaded (%zu chars)\n", strlen(g_key2));
+    if (vault_load_key(g_pass_path, g_pass, sizeof(g_pass)) == 0) plog("[main] panel password is set\n");
+    char mg[300], mw[300];
+    snprintf(mg, sizeof(mg), "%s/mic_probe_running", data_dir);
+    snprintf(mw, sizeof(mw), "%s/mic_probe.wav", data_dir);
+    mic_init(mg, mw);
+    twitch_init(g_twitch_path);
     int rc = vault_load_key(g_vault_path, g_key, sizeof(g_key));
     if (rc == 0) plog("[main] stream key loaded from vault (%zu chars)\n", strlen(g_key));
     else if (rc == -1) plog("[main] no stream key saved yet\n");
@@ -186,6 +220,7 @@ static void *stream_thread(void *arg) {
     stream_cfg_t *cfg = arg;
     int rc = stream_run(cfg, &g_stop_flag);
     memset(cfg->key, 0, sizeof(cfg->key));
+    memset(cfg->dest2_key, 0, sizeof(cfg->dest2_key));
     free(cfg);
     pthread_mutex_lock(&g_m);
     if (rc != 0) {
@@ -226,6 +261,9 @@ int ctl_start(char *err, size_t cap) {
     cfg->audio_kbps = g_set.audio_kbps;
     cfg->full_screen = g_set.full_screen;
     cfg->adaptive = g_set.adaptive;
+    cfg->dest2 = g_set.dest2 && g_key2[0];
+    snprintf(cfg->dest2_url, sizeof(cfg->dest2_url), "%s", g_set.dest2_url);
+    snprintf(cfg->dest2_key, sizeof(cfg->dest2_key), "%s", g_key2);
     cfg->record = g_set.record;
     snprintf(cfg->record_dir, sizeof(cfg->record_dir), "%s", g_set.record_dir);
     cfg->record_split_mb = g_set.record_split_mb;
@@ -352,6 +390,26 @@ void ctl_get_status(ptl_status_t *o) {
     snprintf(o->game_title, sizeof(o->game_title), "%s", g_game_title);
     o->pad_state = 0; /* controller shortcut removed: libScePad froze the payload */
     o->showing_home = st.phase != STREAM_IDLE && st.showing_home;
+    int live2 = st.phase != STREAM_IDLE && g_set.dest2 && g_key2[0];
+    o->dest2_state = !live2 ? PTL_IDLE : st.dest2_phase == STREAM_LIVE ? PTL_LIVE
+                   : st.dest2_phase == STREAM_RECONNECTING ? PTL_RECONNECTING : PTL_CONNECTING;
+    o->dest2_sent_kbps = live2 ? st.dest2_sent_kbps : 0;
+    o->dest2_reconnects = st.dest2_reconnects;
+    snprintf(o->dest2_error, sizeof(o->dest2_error), "%s", live2 ? st.dest2_error : "");
+    o->key2_set = g_key2[0] != 0;
+    if (o->key2_set) {
+        size_t kl = strlen(g_key2);
+        snprintf(o->key2_hint, sizeof(o->key2_hint), "****%s", kl > 4 ? g_key2 + kl - 4 : "");
+    }
+    twitch_info_t ti;
+    twitch_get(&ti);
+    o->twitch_state = ti.state;
+    snprintf(o->twitch_login, sizeof(o->twitch_login), "%s", ti.login);
+    snprintf(o->twitch_user_code, sizeof(o->twitch_user_code), "%s", ti.user_code);
+    snprintf(o->twitch_verify_url, sizeof(o->twitch_verify_url), "%s", ti.verify_url);
+    snprintf(o->twitch_msg, sizeof(o->twitch_msg), "%s", ti.msg);
+    o->password_set = g_pass[0] != 0;
+    o->mic_state = mic_status(o->mic_msg, sizeof(o->mic_msg));
     rec_stats_t rs;
     recorder_get_stats(&rs);
     o->recording = rs.active;
@@ -393,6 +451,21 @@ void ctl_tick(void) {
     pthread_mutex_unlock(&g_m);
     stream_set_show_home(show_home);
     if (changed) plog("[main] game: %s%s%s\n", running ? tid : "(none)", running ? " " : "", running ? name : "");
+    pthread_mutex_lock(&g_m);
+    int tw = g_set.twitch_auto && g_set.twitch_client_id[0];
+    char cid[64];
+    snprintf(cid, sizeof(cid), "%s", g_set.twitch_client_id);
+    int new_cat = running && name[0] && strcmp(name, g_last_category) != 0;
+    if (tw && new_cat) snprintf(g_last_category, sizeof(g_last_category), "%s", name);
+    pthread_mutex_unlock(&g_m);
+    if (tw && new_cat && streaming_now()) {
+        plog("[main] twitch: setting the category to the running game\n");
+        twitch_set_category(cid, name);
+    } else if (tw && new_cat) {
+        pthread_mutex_lock(&g_m);
+        g_last_category[0] = '\0'; /* not live: set it when the stream starts */
+        pthread_mutex_unlock(&g_m);
+    }
     if (running && (!was || changed) && want && !streaming_now()) {
         char err[160];
         plog("[main] a game started: autostart\n");
@@ -449,4 +522,124 @@ int ctl_list_storage(ptl_volume_t *out, int max) {
     (void)out; (void)max;
 #endif
     return n;
+}
+
+/* ---- 1.2 ---- */
+int ctl_set_key2(const char *key, char *err, size_t cap) {
+    pthread_mutex_lock(&g_m);
+    int rc = 0;
+    if (!key || !key[0]) {
+        memset(g_key2, 0, sizeof(g_key2));
+        unlink(g_vault2_path);
+        plog("[main] second destination key deleted\n");
+    } else if (strlen(key) >= sizeof(g_key2) || strpbrk(key, " \t\r\n")) {
+        snprintf(err, cap, "chave invalida");
+        rc = -1;
+    } else if (vault_save_key(g_vault2_path, key) != 0) {
+        snprintf(err, cap, "nao foi possivel gravar a chave");
+        rc = -1;
+    } else {
+        snprintf(g_key2, sizeof(g_key2), "%s", key);
+        plog("[main] second destination key saved (%zu chars)\n", strlen(g_key2));
+    }
+    pthread_mutex_unlock(&g_m);
+    return rc;
+}
+
+int ctl_list_ingests(ptl_ingest_t *out, int max) {
+    int n = ingest_list(out, max);
+    return n < 0 ? 0 : n;
+}
+
+int ctl_twitch_connect(char *err, size_t cap) {
+    pthread_mutex_lock(&g_m);
+    char cid[64];
+    snprintf(cid, sizeof(cid), "%s", g_set.twitch_client_id);
+    pthread_mutex_unlock(&g_m);
+    if (!cid[0]) { snprintf(err, cap, "informe o Client ID do seu app da Twitch e salve"); return -1; }
+    return twitch_connect_start(cid, err, cap);
+}
+
+int ctl_twitch_disconnect(void) {
+    twitch_disconnect();
+    return 0;
+}
+
+static void hexs(const uint8_t *b, size_t n, char *out) {
+    static const char d[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) { out[2 * i] = d[b[i] >> 4]; out[2 * i + 1] = d[b[i] & 15]; }
+    out[2 * n] = '\0';
+}
+
+static int pass_hash(const char *salt_hex, const char *pw, char out_hex[65]) {
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf), "ps5-twitch-live:%s:%s", salt_hex, pw);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return -1;
+    uint8_t h[32];
+    int rc = crypto_sha256(buf, (size_t)n, h);
+    memset(buf, 0, sizeof(buf));
+    if (rc) return -1;
+    hexs(h, 32, out_hex);
+    return 0;
+}
+
+int ctl_password_set(const char *pw, char *err, size_t cap) {
+    pthread_mutex_lock(&g_m);
+    int rc = 0;
+    if (!pw || !pw[0]) {
+        memset(g_pass, 0, sizeof(g_pass));
+        unlink(g_pass_path);
+        plog("[main] panel password removed\n");
+    } else if (strlen(pw) < 4 || strlen(pw) > 128) {
+        snprintf(err, cap, "a senha precisa ter de 4 a 128 caracteres");
+        rc = -1;
+    } else {
+        uint8_t salt[16];
+        char salt_hex[33], h[65], rec[160];
+        if (crypto_random(salt, sizeof(salt)) != 0) { rc = -1; snprintf(err, cap, "sem gerador aleatorio"); }
+        else {
+            hexs(salt, sizeof(salt), salt_hex);
+            if (pass_hash(salt_hex, pw, h) != 0) { rc = -1; snprintf(err, cap, "falha ao calcular a senha"); }
+            else {
+                snprintf(rec, sizeof(rec), "%s:%s", salt_hex, h);
+                if (vault_save_key(g_pass_path, rec) != 0) { rc = -1; snprintf(err, cap, "nao foi possivel gravar a senha"); }
+                else { snprintf(g_pass, sizeof(g_pass), "%s", rec); plog("[main] panel password set\n"); }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_m);
+    return rc;
+}
+
+int ctl_password_check(const char *pw) {
+    pthread_mutex_lock(&g_m);
+    char rec[160];
+    snprintf(rec, sizeof(rec), "%s", g_pass);
+    pthread_mutex_unlock(&g_m);
+    if (!rec[0]) return 1;
+    char *colon = strchr(rec, ':');
+    if (!colon || !pw) return 0;
+    *colon = '\0';
+    char h[65];
+    if (pass_hash(rec, pw, h) != 0) return 0;
+    const char *want = colon + 1;
+    unsigned diff = (unsigned)(strlen(want) ^ 64u);
+    for (size_t i = 0; i < 64 && want[i]; i++) diff |= (unsigned)(want[i] ^ h[i]);
+    return diff == 0;
+}
+
+int ctl_mic_probe(char *err, size_t cap) {
+    if (streaming_now()) { snprintf(err, cap, "pare a live antes de testar o microfone"); return -1; }
+    return mic_probe_start(err, cap);
+}
+
+/* Capture (re)open: is there no game, i.e. should game-only mode show the whole screen? */
+int ctl_home_query(void) {
+    char tid[16] = "", name[128] = "";
+    uint32_t app = 0;
+    int running = game_detect(tid, sizeof(tid), name, sizeof(name), &app);
+    pthread_mutex_lock(&g_m);
+    int home = g_set.home_when_idle && !g_set.full_screen && !running;
+    pthread_mutex_unlock(&g_m);
+    return home;
 }

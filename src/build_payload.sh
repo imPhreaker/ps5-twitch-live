@@ -18,7 +18,7 @@ CFLAGS="-Wall -Wextra -O2 -DPTL_GIT_SHA=\"$GIT_SHA\" -I$HERE"
 
 OBJS=()
 bash "$ROOT/web/embed.sh"
-for f in main capture_test stream control http tls vault game recorder log avcap h264 amf flv rtmp; do
+for f in main capture_test stream control http tls vault game recorder https ingest twitch mic log avcap h264 amf flv rtmp; do
     "$CC" $CFLAGS -c "$HERE/$f.c" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done
