@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 — 2026-12-15
+
+Igual à 1.1.0-rc3, validada no console: gravação local no SSD interno durante a live na Twitch
+(1080p60) e troca automática tela do sistema ↔ jogo. O encerramento após o repouso ainda não
+foi exercitado no console.
+
 ## 1.1.0-rc3 — 2026-12-15
 
 - Corrigido: "Salvar" não fazia nada com a gravação ligada. O campo de espaço livre mínimo
