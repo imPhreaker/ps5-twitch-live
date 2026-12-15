@@ -27,6 +27,8 @@
 #include <sys/thr.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <time.h>
+#include <ps5/mdbg.h>
 
 #define DATA_DIR   "/data/ps5-twitch-live"
 #define LOG_PATH   DATA_DIR "/ps5-twitch-live.log"
@@ -41,41 +43,64 @@
 static volatile int g_stop;
 
 /* ---- single instance ------------------------------------------------------------
- * The pid file holds "pid boot_time". A pid from an earlier boot is stale. A live
- * copy is asked to stop through STOP_PATH; it is never killed (pids get reused). */
-static long boot_time(void) {
-    struct timeval tv;
-    size_t len = sizeof(tv);
-    if (sysctlbyname("kern.boottime", &tv, &len, NULL, 0) != 0) return 0;
-    return (long)tv.tv_sec;
-}
+ * Same scheme as ps5-discord-ng (c) 2026 geodox, MIT: the pid file holds "pid addr m0 m1".
+ * A newer copy reads m0/m1 back from the old pid at addr (mdbg_copyout) before touching it:
+ * pids are reused across reboots and other payloads get the same low pids, so a bare pid
+ * proves nothing. Only a verified copy is asked to stop, and killed if it does not. */
+static volatile uint64_t g_instance_marker[2];
 
 static int pid_alive(int pid) { return kill(pid, 0) == 0 || errno == EPERM; }
 
+static int wait_pid_gone(int pid, int ms) {
+    for (int t = 0; t < ms; t += 100) {
+        if (!pid_alive(pid)) return 1;
+        usleep(100000);
+    }
+    return !pid_alive(pid);
+}
+
 static int take_over_instance(void) {
-    long bt = boot_time();
     FILE *f = fopen(PID_PATH, "rb");
     if (f) {
         int old = 0;
-        long old_bt = 0;
-        int n = fscanf(f, "%d %ld", &old, &old_bt);
+        unsigned long addr = 0;
+        unsigned long long m0 = 0, m1 = 0;
+        int n = fscanf(f, "%d %lx %llx %llx", &old, &addr, &m0, &m1);
         fclose(f);
-        if (n == 2 && old > 1 && old != (int)getpid() && old_bt == bt && bt && pid_alive(old)) {
-            plog("[main] previous copy pid %d is running: asking it to stop\n", old);
-            FILE *s = fopen(STOP_PATH, "wb");
-            if (s) { fprintf(s, "%d\n", old); fclose(s); }
-            int gone = 0;
-            for (int i = 0; i < 150 && !gone; i++) { usleep(100000); gone = !pid_alive(old); }
-            unlink(STOP_PATH);
-            if (!gone) {
-                plog("[main] previous copy pid %d did not stop within 15 s\n", old);
-                return -1;
+        if (n >= 1 && old > 1 && old != (int)getpid() && pid_alive(old)) {
+            uint64_t seen[2] = {0, 0};
+            if (n != 4 || !addr || mdbg_copyout(old, (intptr_t)addr, seen, sizeof(seen)) != 0 ||
+                seen[0] != m0 || seen[1] != m1) {
+                plog("[main] pid file names pid %d, which is not a running ps5-twitch-live: left alone\n", old);
+            } else {
+                plog("[main] previous copy pid %d is running: asking it to stop\n", old);
+                FILE *st = fopen(STOP_PATH, "wb");
+                if (st) { fprintf(st, "%d\n", old); fclose(st); }
+                int gone = wait_pid_gone(old, 10000);
+                if (!gone) {
+                    plog("[main] previous copy pid %d did not stop: killing it\n", old);
+                    kill(old, SIGKILL);
+                    gone = wait_pid_gone(old, 5000);
+                }
+                unlink(STOP_PATH);
+                if (!gone) {
+                    plog("[main] previous copy pid %d is still alive after SIGKILL\n", old);
+                    return -1;
+                }
+                plog("[main] previous copy stopped\n");
             }
-            plog("[main] previous copy stopped\n");
         }
     }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_instance_marker[0] = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ 0x50544c49u;
+    g_instance_marker[1] = ((uint64_t)getpid() << 40) ^ (uint64_t)time(NULL) ^ (uintptr_t)&ts;
     f = fopen(PID_PATH, "wb");
-    if (f) { fprintf(f, "%d %ld\n", (int)getpid(), bt); fclose(f); }
+    if (f) {
+        fprintf(f, "%d %lx %llx %llx\n", (int)getpid(), (unsigned long)(uintptr_t)g_instance_marker,
+                (unsigned long long)g_instance_marker[0], (unsigned long long)g_instance_marker[1]);
+        fclose(f);
+    }
     return 0;
 }
 
