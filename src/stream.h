@@ -14,6 +14,9 @@ typedef struct stream_cfg {
     uint32_t seconds;       /* 0 = until stopped */
     uint32_t dump_flv_s;    /* >0: also write the first N seconds sent to dump.flv */
     uint32_t adaptive;      /* lower/raise the encoder bitrate with the network */
+    uint32_t record;        /* also record to record_dir (FLV files) */
+    char record_dir[192];
+    uint32_t record_split_mb, record_min_free_mb;
     const char *dump_path;
 } stream_cfg_t;
 
@@ -28,11 +31,15 @@ typedef struct stream_stats {
     uint32_t target_kbps;       /* encoder bitrate in use */
     uint32_t adaptations;       /* adaptive bitrate changes */
     uint32_t capture_restarts;  /* captures reopened */
+    int showing_home;           /* game-only mode switched to the whole screen (no game) */
     char last_error[160];       /* last connection error, cleared when live */
 } stream_stats_t;
 
 /* Snapshot of the running stream (thread-safe; zeroed phase when idle). */
 void stream_get_stats(stream_stats_t *out);
+
+/* Game-only mode: show the whole screen while no game runs (applied with a capture reopen). */
+void stream_set_show_home(int on);
 
 /* Runs until *stop becomes non-zero or cfg->seconds elapse. Returns 0, or <0 if the
  * capture could not start. Reconnects to the server on its own. */

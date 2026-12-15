@@ -20,7 +20,20 @@ typedef struct ptl_settings {
                              * payload in scePadInit); kept for settings/API compatibility */
     uint32_t shortcut_mask; /* PTL_BTN_* bits that must be held together (>= 2 buttons) */
     uint32_t shortcut_ms;   /* hold time: 300..3000 ms */
+    uint32_t home_when_idle;/* 0/1: in game-only mode, show the whole screen while no game runs */
+    uint32_t record;        /* 0/1: also record what is streamed to record_dir */
+    char record_dir[192];   /* absolute path of an existing writable folder */
+    uint32_t record_split_mb; /* start a new file after this size (FAT32 limit: keep < 4096) */
+    uint32_t record_min_free_mb; /* stop recording below this free space */
 } ptl_settings_t;
+
+/* A mounted filesystem, for picking the recording folder. */
+typedef struct ptl_volume {
+    char path[128];         /* mount point, e.g. "/mnt/usb0" */
+    char fs[16];            /* filesystem type, e.g. "exfatfs", "msdosfs", "ufs" */
+    uint64_t total_mb, free_mb;
+    int writable;           /* not mounted read-only */
+} ptl_volume_t;
 
 /* Controller buttons for shortcut_mask (DualSense bit layout as read by libScePad;
  * ASSUMPTION taken from the PS4 SDK layout, confirmed on the console via the log). */
@@ -71,6 +84,12 @@ typedef struct ptl_status {
     int game_running;         /* a game process was found */
     char game_id[16];         /* e.g. "PPSA01234" or "" */
     char game_title[128];     /* e.g. "Astro Bot" (UTF-8) or "" */
+    int showing_home;         /* game-only mode temporarily switched to the whole screen */
+    int recording;            /* a recording file is being written */
+    char record_file[192];    /* current (or last) recording file path */
+    uint64_t record_bytes;    /* bytes written to the current file */
+    uint64_t record_free_mb;  /* free space where it records */
+    char record_error[128];   /* why recording stopped/failed, Portuguese, may be empty */
     int pad_state;            /* 0 shortcut off, 1 reading the controller, 2 unavailable */
     char pad_msg[96];         /* Portuguese detail for pad_state 2 */
     ptl_settings_t settings;
@@ -93,6 +112,9 @@ int ctl_stop(void);
 /* Ends the whole payload (stream, panel, process). The reply is sent before it exits. */
 int ctl_quit(void);
 
+/* Lists mounted filesystems (largest first). Returns the count (<= max). */
+int ctl_list_storage(ptl_volume_t *out, int max);
+
 /* Path of the log file served at /api/log. */
 const char *ctl_log_path(void);
 
@@ -104,6 +126,8 @@ int ctl_init(const char *data_dir, const char *log_path, const char *legacy_ini)
 int ctl_autostart_enabled(void);
 /* Set by ctl_quit(); main() watches it. */
 int ctl_quit_requested(void);
+/* main() noticed a long freeze (rest mode): ends a running stream. */
+void ctl_on_resume(uint64_t frozen_ms);
 /* Game detection + autostart when a game opens; call every ~2 s. */
 void ctl_tick(void);
 

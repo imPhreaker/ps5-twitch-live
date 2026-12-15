@@ -242,8 +242,24 @@ int main(void) {
         if (ctl_start(err, sizeof(err)) != 0) plog("[main] autostart failed: %s\n", err);
     }
 
+    struct timespec rt0;
+    clock_gettime(CLOCK_REALTIME, &rt0);
+    uint64_t mono_prev = mono_us(), real_prev = (uint64_t)rt0.tv_sec * 1000000ULL + (uint64_t)rt0.tv_nsec / 1000ULL;
     for (int tick = 0; !g_stop; tick++) {
         usleep(250000);
+        /* rest mode: this loop wakes every 250 ms; a much longer gap on either clock means the
+         * console froze the payload (CLOCK_MONOTONIC may or may not count the suspended time) */
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        uint64_t mono_now = mono_us(), real_now = (uint64_t)rt.tv_sec * 1000000ULL + (uint64_t)rt.tv_nsec / 1000ULL;
+        uint64_t gap_m = mono_now - mono_prev, gap_r = real_now > real_prev ? real_now - real_prev : 0;
+        mono_prev = mono_now;
+        real_prev = real_now;
+        /* only the monotonic clock ends a stream: a wall-clock jump alone may be a time sync */
+        if (gap_m > 15000000ULL) ctl_on_resume(gap_m / 1000ULL);
+        else if (gap_r > 15000000ULL)
+            plog("[main] wall clock jumped %llu s while the monotonic clock moved %llu ms (time sync or rest)\n",
+                 (unsigned long long)(gap_r / 1000000ULL), (unsigned long long)(gap_m / 1000ULL));
         if (ctl_quit_requested()) g_stop = 1;
         if (tick % 8 == 0) ctl_tick();
     }

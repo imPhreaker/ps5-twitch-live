@@ -3,6 +3,7 @@
 
 #include "game.h"
 #include "log.h"
+#include "recorder.h"
 #include "stream.h"
 #include "tls.h"
 #include "vault.h"
@@ -43,6 +44,10 @@ static void defaults(ptl_settings_t *s) {
     s->adaptive = 1;
     s->shortcut_mask = PTL_BTN_R1 | PTL_BTN_R2 | PTL_BTN_UP;
     s->shortcut_ms = 1000;
+    s->home_when_idle = 1;
+    snprintf(s->record_dir, sizeof(s->record_dir), "/data/ps5-twitch-live/vods");
+    s->record_split_mb = 3800;
+    s->record_min_free_mb = 2048;
 }
 
 /* key = value lines; unknown keys ignored. Values have no spaces. */
@@ -53,6 +58,16 @@ static void parse_ini(const char *path, ptl_settings_t *s, char *key_out, size_t
     while (fgets(line, sizeof(line), f)) {
         char k[64], v[512];
         if (line[0] == '#' || line[0] == ';') continue;
+        if (!strncmp(line, "record_dir", 10)) { /* the only value that may contain spaces */
+            char *eq = strchr(line, '=');
+            if (eq) {
+                eq++;
+                while (*eq == ' ') eq++;
+                size_t l = strcspn(eq, "\r\n");
+                if (l < sizeof(s->record_dir)) { memcpy(s->record_dir, eq, l); s->record_dir[l] = '\0'; }
+            }
+            continue;
+        }
         if (sscanf(line, " %63[^= ] = %511s", k, v) != 2) continue;
         unsigned long n = strtoul(v, NULL, 10);
         if (!strcmp(k, "url")) snprintf(s->url, sizeof(s->url), "%s", v);
@@ -66,6 +81,10 @@ static void parse_ini(const char *path, ptl_settings_t *s, char *key_out, size_t
         else if (!strcmp(k, "shortcut")) s->shortcut = n ? 1 : 0;
         else if (!strcmp(k, "shortcut_mask")) s->shortcut_mask = (uint32_t)strtoul(v, NULL, 0);
         else if (!strcmp(k, "shortcut_ms")) s->shortcut_ms = (uint32_t)n;
+        else if (!strcmp(k, "home_when_idle")) s->home_when_idle = n ? 1 : 0;
+        else if (!strcmp(k, "record")) s->record = n ? 1 : 0;
+        else if (!strcmp(k, "record_split_mb")) s->record_split_mb = (uint32_t)n;
+        else if (!strcmp(k, "record_min_free_mb")) s->record_min_free_mb = (uint32_t)n;
         else if (!strcmp(k, "key") && key_out) snprintf(key_out, key_cap, "%s", v);
     }
     fclose(f);
@@ -78,9 +97,11 @@ static int write_settings(const ptl_settings_t *s) {
     if (!f) return -1;
     fprintf(f, "# ps5-twitch-live settings (the stream key is in vault.bin)\n"
                "url = %s\npreset = %s\nvideo_kbps = %u\naudio_kbps = %u\nfull_screen = %u\nautostart = %u\n"
-               "autostart_game = %u\nadaptive = %u\nshortcut = %u\nshortcut_mask = %#x\nshortcut_ms = %u\n",
+               "autostart_game = %u\nadaptive = %u\nshortcut = %u\nshortcut_mask = %#x\nshortcut_ms = %u\n"
+               "home_when_idle = %u\nrecord = %u\nrecord_dir = %s\nrecord_split_mb = %u\nrecord_min_free_mb = %u\n",
             s->url, s->preset, s->video_kbps, s->audio_kbps, s->full_screen, s->autostart,
-            s->autostart_game, s->adaptive, s->shortcut, s->shortcut_mask, s->shortcut_ms);
+            s->autostart_game, s->adaptive, s->shortcut, s->shortcut_mask, s->shortcut_ms,
+            s->home_when_idle, s->record, s->record_dir, s->record_split_mb, s->record_min_free_mb);
     int ok = fclose(f) == 0;
     if (!ok || rename(tmp, g_settings_path) != 0) { unlink(tmp); return -1; }
     return 0;
@@ -92,6 +113,14 @@ static int validate(const ptl_settings_t *s, char *err, size_t cap) {
     if (!preset_ok(s->preset)) { snprintf(err, cap, "qualidade invalida"); return -1; }
     if (s->video_kbps < 500 || s->video_kbps > 8000) { snprintf(err, cap, "bitrate de video deve ficar entre 500 e 8000 kbps"); return -1; }
     if (s->audio_kbps < 64 || s->audio_kbps > 160) { snprintf(err, cap, "bitrate de audio deve ficar entre 64 e 160 kbps"); return -1; }
+    if (s->record) {
+        if (s->record_dir[0] != '/' || strstr(s->record_dir, "..") || strpbrk(s->record_dir, "\r\n")) {
+            snprintf(err, cap, "pasta de gravacao invalida (use um caminho absoluto, ex.: /mnt/usb0/lives)");
+            return -1;
+        }
+        if (s->record_split_mb < 500 || s->record_split_mb > 3900) { snprintf(err, cap, "divisao dos arquivos entre 500 e 3900 MB"); return -1; }
+        if (s->record_min_free_mb < 500 || s->record_min_free_mb > 100000) { snprintf(err, cap, "espaco livre minimo entre 500 e 100000 MB"); return -1; }
+    }
     if (0) { /* shortcut removed */
         uint32_t m = s->shortcut_mask & PTL_BTN_ALL;
         int bits = 0;
@@ -197,6 +226,11 @@ int ctl_start(char *err, size_t cap) {
     cfg->audio_kbps = g_set.audio_kbps;
     cfg->full_screen = g_set.full_screen;
     cfg->adaptive = g_set.adaptive;
+    cfg->record = g_set.record;
+    snprintf(cfg->record_dir, sizeof(cfg->record_dir), "%s", g_set.record_dir);
+    cfg->record_split_mb = g_set.record_split_mb;
+    cfg->record_min_free_mb = g_set.record_min_free_mb;
+    stream_set_show_home(!g_set.full_screen && g_set.home_when_idle && !g_game_running);
     g_stop_flag = 0;
     g_err[0] = '\0';
     if (pthread_create(&g_thr, NULL, stream_thread, cfg) != 0) {
@@ -317,6 +351,14 @@ void ctl_get_status(ptl_status_t *o) {
     snprintf(o->game_id, sizeof(o->game_id), "%s", g_game_id);
     snprintf(o->game_title, sizeof(o->game_title), "%s", g_game_title);
     o->pad_state = 0; /* controller shortcut removed: libScePad froze the payload */
+    o->showing_home = st.phase != STREAM_IDLE && st.showing_home;
+    rec_stats_t rs;
+    recorder_get_stats(&rs);
+    o->recording = rs.active;
+    snprintf(o->record_file, sizeof(o->record_file), "%s", rs.file);
+    o->record_bytes = rs.bytes;
+    o->record_free_mb = rs.free_mb;
+    snprintf(o->record_error, sizeof(o->record_error), "%s", rs.error);
     o->settings = g_set;
     snprintf(o->version, sizeof(o->version), "%s", PTL_VERSION_FULL);
     pthread_mutex_unlock(&g_m);
@@ -347,7 +389,9 @@ void ctl_tick(void) {
     snprintf(g_game_id, sizeof(g_game_id), "%s", tid);
     snprintf(g_game_title, sizeof(g_game_title), "%s", name);
     int want = g_set.autostart_game && g_key[0];
+    int show_home = !g_set.full_screen && g_set.home_when_idle && !running;
     pthread_mutex_unlock(&g_m);
+    stream_set_show_home(show_home);
     if (changed) plog("[main] game: %s%s%s\n", running ? tid : "(none)", running ? " " : "", running ? name : "");
     if (running && (!was || changed) && want && !streaming_now()) {
         char err[160];
@@ -355,4 +399,50 @@ void ctl_tick(void) {
         if (ctl_start(err, sizeof(err)) == 0) notify("ps5-twitch-live: jogo aberto, iniciando a live");
         else plog("[main] autostart on game failed: %s\n", err);
     }
+}
+
+/* Called by main() when the payload notices it was frozen for a long time (rest mode). */
+void ctl_on_resume(uint64_t frozen_ms) {
+    plog("[main] the console was suspended for ~%llu s (rest mode)\n", (unsigned long long)(frozen_ms / 1000));
+    if (streaming_now()) {
+        plog("[main] ending the stream after rest mode\n");
+        ctl_stop();
+        pthread_mutex_lock(&g_m);
+        snprintf(g_err, sizeof(g_err), "live encerrada: o console entrou em repouso");
+        pthread_mutex_unlock(&g_m);
+        notify("ps5-twitch-live: live encerrada (o console entrou em repouso)");
+    }
+}
+
+#ifdef __PROSPERO__
+#include <sys/param.h>
+#include <sys/mount.h>
+#endif
+
+int ctl_list_storage(ptl_volume_t *out, int max) {
+    int n = 0;
+#ifdef __PROSPERO__
+    struct statfs fs[64];
+    int cnt = getfsstat(fs, sizeof(fs), MNT_NOWAIT);
+    for (int i = 0; i < cnt && n < max; i++) {
+        const char *mp = fs[i].f_mntonname;
+        /* places a user can write videos to: /data, /user, /mnt/<external drives> */
+        if (strncmp(mp, "/mnt/", 5) && strcmp(mp, "/data") && strcmp(mp, "/user")) continue;
+        uint64_t total = (uint64_t)fs[i].f_blocks * fs[i].f_bsize / (1024u * 1024u);
+        if (total < 1024) continue; /* skip tiny system mounts */
+        ptl_volume_t *v = &out[n++];
+        snprintf(v->path, sizeof(v->path), "%s", mp);
+        snprintf(v->fs, sizeof(v->fs), "%s", fs[i].f_fstypename);
+        v->total_mb = total;
+        v->free_mb = (uint64_t)fs[i].f_bavail * fs[i].f_bsize / (1024u * 1024u);
+        v->writable = !(fs[i].f_flags & MNT_RDONLY);
+    }
+    for (int i = 0; i < n; i++) /* largest first */
+        for (int j = i + 1; j < n; j++)
+            if (out[j].total_mb > out[i].total_mb) { ptl_volume_t t = out[i]; out[i] = out[j]; out[j] = t; }
+    if (n == 0) plog("[main] storage: getfsstat -> %d, no usable volume\n", cnt);
+#else
+    (void)out; (void)max;
+#endif
+    return n;
 }

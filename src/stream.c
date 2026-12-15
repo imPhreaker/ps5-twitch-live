@@ -15,6 +15,7 @@
 #include "flv.h"
 #include "h264.h"
 #include "log.h"
+#include "recorder.h"
 #include "rtmp.h"
 #include "version.h"
 
@@ -61,6 +62,9 @@ static avcap_t *_Atomic g_cap;
  * park; the supervisor in stream_run closes and reopens the capture. */
 static atomic_int g_cap_lost, g_video_parked, g_audio_parked;
 static atomic_uint g_cap_gen;
+static atomic_int g_show_home, g_gave_up;
+
+void stream_set_show_home(int on) { atomic_store(&g_show_home, on ? 1 : 0); }
 static atomic_ullong g_cap_opened_us, st_cap_restarts;
 static volatile int *g_stop;
 static atomic_int g_quit;          /* internal stop for worker threads */
@@ -114,6 +118,7 @@ static void queue_drain(void) {
 }
 
 static void enqueue(uint8_t type, int key, uint32_t gen, int64_t ts_ms, const bytebuf_t *body) {
+    recorder_push(type, key, gen, ts_ms, body->p, body->len); /* before any network-side drop */
     pkt_t *p = malloc(sizeof(*p) + body->len);
     if (!p) return;
     p->next = NULL;
@@ -497,6 +502,21 @@ drop_conn:
     return NULL;
 }
 
+/* SPS/PPS of the current capture, for the recorder. */
+static int rec_sps(uint8_t *sps, size_t *sl, uint8_t *pps, size_t *pl) {
+    avcap_t *c = atomic_load(&g_cap);
+    if (!c) return -1;
+    const uint8_t *s0, *p0;
+    size_t s0l, p0l;
+    avcap_get_sps_pps(c, &s0, &s0l, &p0, &p0l);
+    if (!s0l || !p0l || s0l > *sl || p0l > *pl) return -1;
+    memcpy(sps, s0, s0l);
+    memcpy(pps, p0, p0l);
+    *sl = s0l;
+    *pl = p0l;
+    return 0;
+}
+
 /* ---- capture recovery ----------------------------------------------------------- */
 static int wait_flag_ms(atomic_int *f, int ms) {
     for (int t = 0; t < ms && !atomic_load(f); t += 20) usleep(20000);
@@ -504,7 +524,9 @@ static int wait_flag_ms(atomic_int *f, int ms) {
 }
 
 /* Runs on the stream_run thread while g_cap_lost is set (game start/exit, source change). */
-static void reopen_capture(const avcap_cfg_t *ac, const char *why) {
+#define CAPTURE_GIVE_UP_US 60000000ULL /* capture gone this long (rest mode, crash): end the stream */
+
+static int reopen_capture(const avcap_cfg_t *ac, const char *why) {
     unsigned long long n = atomic_fetch_add(&st_cap_restarts, 1) + 1;
     plog("[stream] %s: reopening the capture (#%llu)\n", why, n);
     int vp = wait_flag_ms(&g_video_parked, 1000);
@@ -516,9 +538,17 @@ static void reopen_capture(const avcap_cfg_t *ac, const char *why) {
         avcap_abandon(old);
     }
     avcap_t *c = NULL;
+    uint64_t t_begin = mono_us();
     for (unsigned attempt = 1; !stopping(); attempt++) {
         c = avcap_open(ac);
         if (c) break;
+        if (mono_us() - t_begin > CAPTURE_GIVE_UP_US) {
+            plog("[stream] capture unavailable for %llu s: ending the stream\n", CAPTURE_GIVE_UP_US / 1000000ULL);
+            set_phase(STREAM_LIVE, "captura indisponivel por mais de 1 minuto (console em repouso?); live encerrada");
+            atomic_store(&g_gave_up, 1);
+            atomic_store(&g_quit, 1);
+            return -1;
+        }
         if (attempt == 1) set_phase(atomic_load(&st_connected) ? STREAM_LIVE : STREAM_CONNECTING,
                                     "captura de video indisponivel, tentando reabrir");
         /* the capture usually comes back within a second after a game switch */
@@ -527,7 +557,7 @@ static void reopen_capture(const avcap_cfg_t *ac, const char *why) {
             plog("[stream] reopen attempt %u failed, retrying in %d ms\n", attempt, wait_steps * 250);
         for (int i = 0; i < wait_steps && !stopping(); i++) usleep(250000);
     }
-    if (!c) return; /* stopping */
+    if (!c) return -1; /* stopping */
     atomic_store(&g_cap, c);
     atomic_store(&g_cap_opened_us, mono_us());
     atomic_store(&g_video_parked, 0);
@@ -541,7 +571,9 @@ static void reopen_capture(const avcap_cfg_t *ac, const char *why) {
     pthread_mutex_lock(&g_stats_m);
     g_stats.capture_restarts = (uint32_t)n;
     pthread_mutex_unlock(&g_stats_m);
-    plog("[stream] capture reopened (#%llu) at %u kbps\n", n, ac->bitrate / 1000u);
+    plog("[stream] capture reopened (#%llu) at %u kbps, %s\n", n, ac->bitrate / 1000u,
+         ac->full_screen ? "whole screen" : "game only");
+    return 0;
 }
 
 /* ---- run --------------------------------------------------------------------- */
@@ -560,7 +592,8 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     atomic_store(&st_connected, 0); atomic_store(&st_audio_live, 0);
 
     if (avcap_global_init() != 0) { set_phase(STREAM_IDLE, "falha ao carregar a captura (libSceAvcap2)"); return -1; }
-    avcap_cfg_t ac = { cfg->width, cfg->height, cfg->fps, cfg->video_kbps * 1000u, cfg->full_screen };
+    int want_full0 = cfg->full_screen || atomic_load(&g_show_home);
+    avcap_cfg_t ac = { cfg->width, cfg->height, cfg->fps, cfg->video_kbps * 1000u, (uint32_t)want_full0 };
     avcap_t *first = avcap_open(&ac);
     if (!first) { set_phase(STREAM_IDLE, "falha ao abrir a captura de video (reinicie o console se persistir)"); return -2; }
     atomic_store(&g_cap, first);
@@ -568,11 +601,23 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     atomic_store(&g_video_parked, 0);
     atomic_store(&g_audio_parked, 0);
     atomic_store(&g_cap_gen, 0);
+    atomic_store(&g_gave_up, 0);
     atomic_store(&st_cap_restarts, 0);
     atomic_store(&g_cap_opened_us, mono_us());
     pthread_mutex_lock(&g_clk_m);
     g_clk_pts = g_clk_mono = 0;
     pthread_mutex_unlock(&g_clk_m);
+
+    if (cfg->record) {
+        rec_cfg_t rc;
+        memset(&rc, 0, sizeof(rc));
+        snprintf(rc.dir, sizeof(rc.dir), "%s", cfg->record_dir);
+        rc.split_mb = cfg->record_split_mb;
+        rc.min_free_mb = cfg->record_min_free_mb;
+        flv_meta_t m = { cfg->width, cfg->height, cfg->fps >= 60 ? 59.94 : 29.97, cfg->video_kbps,
+                         cfg->audio_kbps, 48000, 2, 1, "ps5-twitch-live " PTL_VERSION };
+        if (recorder_start(&rc, &m, rec_sps) != 0) notify("ps5-twitch-live: gravacao indisponivel (pasta inacessivel)");
+    }
     set_phase(STREAM_CONNECTING, NULL);
 
     pthread_t vt, at, st;
@@ -618,10 +663,22 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
                 atomic_store(&g_cap_lost, 1);
             }
         }
-        if (atomic_load(&g_cap_lost)) {
-            reopen_capture(&ac, "capture lost");
+        uint32_t want_full = (cfg->full_screen || atomic_load(&g_show_home)) ? 1u : 0u;
+        if (!atomic_load(&g_cap_lost) && ac.full_screen != want_full) {
+            plog("[stream] %s\n", want_full ? "no game: showing the whole screen" : "game running: game only");
+            ac.full_screen = want_full;
+            atomic_store(&g_cap_lost, 1);
+            if (reopen_capture(&ac, "source change") != 0) break;
             continue;
         }
+        if (atomic_load(&g_cap_lost)) {
+            ac.full_screen = want_full;
+            if (reopen_capture(&ac, "capture lost") != 0) break;
+            continue;
+        }
+        pthread_mutex_lock(&g_stats_m);
+        g_stats.showing_home = !cfg->full_screen && ac.full_screen;
+        pthread_mutex_unlock(&g_stats_m);
         unsigned long long f = atomic_load(&st_v_frames), b = atomic_load(&st_v_bytes);
         unsigned long long a = atomic_load(&st_a_pkts), s_ = atomic_load(&st_a_silence);
         unsigned long long sb = atomic_load(&st_sent_bytes);
@@ -679,7 +736,7 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
                     g_stats.adaptations = adaptations;
                     pthread_mutex_unlock(&g_stats_m);
                     atomic_store(&g_cap_lost, 1); /* the encoder bitrate is set when the capture opens */
-                    reopen_capture(&ac, "bitrate change");
+                    if (reopen_capture(&ac, "bitrate change") != 0) break;
                     continue;
                 }
             }
@@ -707,6 +764,7 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
      * audio thread only sleeps, so joining is safe. */
     if (a_ok) pthread_join(at, NULL);
     queue_drain();
+    recorder_stop();
     avcap_close(atomic_load(&g_cap));
     atomic_store(&g_cap, NULL);
     pthread_mutex_lock(&g_stats_m);
@@ -714,5 +772,5 @@ int stream_run(const stream_cfg_t *cfg, volatile int *stop) {
     g_stats.started_us = 0;
     pthread_mutex_unlock(&g_stats_m);
     plog("[stream] stopped\n");
-    return 0;
+    return atomic_load(&g_gave_up) ? -3 : 0;
 }
