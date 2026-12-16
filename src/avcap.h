@@ -10,6 +10,7 @@
 
 #define AVCAP_ERR_BUSY    ((int)0x81950008) /* OpenAudio while no game is running */
 #define AVCAP_ERR_PRIVACY ((int)0x8195000e) /* ReadVideo on a protected screen */
+#define AVCAP_ERR_NOTHING_YET ((int)0x81950002) /* ReadVideo: no frame ready yet (13.60, after a keyframe request) */
 
 #define AVCAP_AUDIO_PCM  0u /* 48 kHz stereo float32 interleaved */
 #define AVCAP_AUDIO_OPUS 2u /* system Opus encoder (used by upstream) */

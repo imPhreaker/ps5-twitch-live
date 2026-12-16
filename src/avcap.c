@@ -64,6 +64,7 @@ struct avcap {
     uint8_t pps[0x80]; size_t pps_len;
     uint8_t *vbuf;
     uint8_t *abuf;
+    unsigned nothing_episodes;
 };
 
 static inline void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -354,6 +355,25 @@ int avcap_read_video(avcap_t *c, const uint8_t **data, uint8_t info[AVCAP_VINFO_
     if (!c || !c->v_started) return -1;
     memset(info, 0, AVCAP_VINFO_SIZE);
     int n = g_av.ReadVideo(c->vh, c->vbuf, VBUF_CAP, info, 0 /* blocking */);
+    /* 0x81950002 = "nothing to read yet", not the end of the capture: on 13.60 it follows a
+     * keyframe request. Read again; give up only after 2 s of nothing else. (Finding and
+     * approach from ps5-discord-ng 1.0.1, (c) 2026 geodox, MIT.) */
+    if (n == AVCAP_ERR_NOTHING_YET) {
+        uint64_t t0 = mono_us();
+        unsigned reads = 0;
+        do {
+            reads++;
+            usleep(1000);
+            memset(info, 0, AVCAP_VINFO_SIZE);
+            n = g_av.ReadVideo(c->vh, c->vbuf, VBUF_CAP, info, 0);
+        } while (n == AVCAP_ERR_NOTHING_YET && mono_us() - t0 < 2000000ULL);
+        c->nothing_episodes++;
+        if (n == AVCAP_ERR_NOTHING_YET)
+            plog("[avcap] ReadVideo: only 0x81950002 for 2 s (%u reads)\n", reads);
+        else if (c->nothing_episodes <= 3 || c->nothing_episodes % 100 == 0)
+            plog("[avcap] ReadVideo: nothing to read yet x%u, then %#x (episode %u)\n", reads, (unsigned)n,
+                 c->nothing_episodes);
+    }
     *data = c->vbuf;
     return n;
 }

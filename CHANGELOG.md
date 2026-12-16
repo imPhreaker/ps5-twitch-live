@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0-rc2 — 2026-12-16
+
+- ReadVideo `0x81950002` ("ainda não há quadro") é lido de novo por até 2 s em vez de contar como
+  captura perdida (descoberta do ps5-discord-ng 1.0.1: no FW 13.60 aparece após pedir keyframe).
+
 ## 1.2.0-rc1 — 2026-12-15
 
 - Ao abrir um jogo, a captura é reaberta uma só vez, já no modo certo (antes eram duas, ~2 s).
