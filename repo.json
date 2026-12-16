@@ -1,0 +1,19 @@
+{
+  "name": "imPhreaker",
+  "payloads": [
+    {
+      "id": "ps5-twitch-live",
+      "name": "ps5-twitch-live",
+      "filename": "ps5-twitch-live.elf",
+      "url": "https://github.com/imPhreaker/ps5-twitch-live/releases/download/v1.2.0-rc2/ps5-twitch-live.elf",
+      "description": "Stream the PS5 screen to Twitch (or any RTMP/RTMPS server) without PSN, PC or capture card: hardware H.264/AAC, web panel on port 8100, local VOD recording.",
+      "version": "1.2.0-rc2",
+      "last_update": "2026-12-16",
+      "category": "Media",
+      "checksum": "6b28590d0d879f1214d8bef774af86847d753c40c24095c6dc511c2ac8a6beab",
+      "author": "imPhreaker",
+      "source": "https://github.com/imPhreaker/ps5-twitch-live",
+      "details_url": "https://raw.githubusercontent.com/imPhreaker/ps5-twitch-live/main/README.md"
+    }
+  ]
+}

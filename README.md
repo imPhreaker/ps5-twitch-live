@@ -20,7 +20,13 @@ um painel web no celular ou no PC.
 
 ## Instalação
 
-1. Baixe `ps5-twitch-live.elf` e envie ao seu carregador (`elfldr`, porta 9021, ou o Payload Manager).
+**Pelo Payload Manager (recomendado):** em Ajustes → Fontes → Adicionar fonte, cole
+`https://raw.githubusercontent.com/imPhreaker/ps5-twitch-live/main/repo.json`. O ps5-twitch-live
+aparece na lista; instale e rode por lá, e atualize com um toque quando sair versão nova.
+
+**Manual:**
+
+1. Baixe `ps5-twitch-live.elf` (em Releases) e envie ao seu carregador (`elfldr`, porta 9021, ou o Payload Manager).
 2. O PS5 mostra a notificação **"painel em http://IP-DO-PS5:8100"**. Abra esse endereço
    no celular ou no PC, na mesma rede.
    - A porta 8099 é do ps5-discord-ng; se a 8100 estiver ocupada, o payload usa a próxima
